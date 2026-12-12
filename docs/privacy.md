@@ -98,7 +98,8 @@ Everything below lives on your machine. Mode bits (`0o600`/`0o700`) are applied
 | Quota notification state | `oc-codex-multi-auth-quota-notifications.json` beside the active accounts file | `0o600` / `0o700` |
 | Plugin origin history | `~/.opencode/oc-codex-multi-auth-origin.json` | — |
 | Prompt/catalog caches | `~/.opencode/cache/` (`catalog-*-instructions.md`, `*-meta.json`, `opencode-codex.txt`, `update-check-cache.json`) | — |
-| TUI quota caches | `oc-codex-multi-auth-tui-quota.json`, `oc-codex-multi-auth-tui-quota-overview.json`, `oc-codex-multi-auth-workspace-names.json` under `$OPENCODE_STATE_DIR` or `~/.local/state/opencode` | `0o600` |
+| TUI pool quota overview | `oc-codex-multi-auth-tui-quota-overview.json` beside the active global or per-project accounts file | `0o600` |
+| Serving-account quota and workspace-name caches | `oc-codex-multi-auth-tui-quota.json` and `oc-codex-multi-auth-workspace-names.json` in the OpenCode state directory (`$OPENCODE_STATE_DIR`, else `$XDG_STATE_HOME/opencode` or `~/.local/state/opencode`) | `0o600` |
 | Request logs (opt-in) | `~/.opencode/logs/codex-plugin/request-<n>-<stage>.json` | file `0o600`, dir `0o700` |
 | OpenCode host files | `~/.config/opencode/opencode.json`, `~/.config/opencode/tui.json`, `$XDG_DATA_HOME/opencode/auth.json` (default `~/.local/share/opencode/auth.json`) | host-managed |
 | OS keychain (opt-in) | `CODEX_KEYCHAIN=1` → OS credential store, service `oc-codex-multi-auth`; JSON rollback artifacts use `*.migrated-to-keychain.*` | OS-managed |

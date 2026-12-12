@@ -824,11 +824,12 @@ plugin routes; a session that has not run anything yet still shows the line.
 
 #### Where the numbers come from
 
-Pool quota is read from `/wham/usage` on a five-minute interval and cached at
-`oc-codex-multi-auth-tui-quota-overview.json` in the OpenCode state directory
-(`OPENCODE_STATE_DIR` overrides it), so several OpenCode windows share one
-round of requests. The account currently serving requests is refreshed from
-response headers after every response and folded into the cached pool.
+The V1 and V2 displays cache pool quota at
+`oc-codex-multi-auth-tui-quota-overview.json` beside the active global or
+per-project accounts file. Windows using the same pool share the
+[display refresh budget](#display-refresh-request-budget), ten minutes by
+default. Matching response headers from the separate serving-account cache
+in the OpenCode state directory can update the displayed pool figures.
 
 ### Beginner safe mode
 
@@ -890,7 +891,7 @@ process environment. Same `"1"`-only truthy rule for booleans unless noted.
 | `OPENCODE_SKIP_EMAIL_HYDRATE=1` | skip account email hydrate during account-manager bootstrap |
 | `FORCE_INTERACTIVE_MODE=1` | force interactive menu paths even when the host looks non-interactive |
 | `OPENCODE_TUI` / `OPENCODE_DESKTOP` | `=1` marks the session non-interactive; normally set by the host, not by you |
-| `OPENCODE_STATE_DIR` | override the OpenCode state dir used for the TUI quota cache files (default `~/.local/state/opencode`) |
+| `OPENCODE_STATE_DIR` | override the OpenCode state directory used for the serving-account and workspace-name caches and lookup of the legacy overview, not the active pool overview |
 | `ENABLE_PLUGIN_REQUEST_LOGGING=1` | log request metadata to `~/.opencode/logs/codex-plugin/` (no raw bodies) |
 | `CODEX_PLUGIN_LOG_BODIES=1` | include raw request/response bodies in log files (sensitive) |
 | `DEBUG_CODEX_PLUGIN=1` | enable debug logging |
@@ -986,7 +987,8 @@ Use `opencode debug config` to confirm merged model entries.
 | `~/.opencode/projects/<project-key>/oc-codex-multi-auth-accounts.json` | per-project account pool |
 | `~/.opencode/projects/<project-key>/oc-codex-multi-auth-flagged-accounts.json` | flagged/deactivated account metadata, always written beside the active accounts file (so `~/.opencode/oc-codex-multi-auth-flagged-accounts.json` when project storage is off) |
 | `~/.opencode/backups/codex-credential-snapshot-*.json` | pre-write credential snapshots, in the `backups/` directory beside the accounts file they cover. Mode `0600` in a `0700` directory on POSIX; Windows uses the profile ACLs instead |
-| `~/.local/state/opencode/oc-codex-multi-auth-tui-quota*.json` | TUI quota caches shared by the provider and TUI plugins (`OPENCODE_STATE_DIR` overrides the directory) |
+| `oc-codex-multi-auth-tui-quota-overview.json` beside the active accounts file | shared V1/V2 pool quota overview |
+| `oc-codex-multi-auth-tui-quota.json` and `oc-codex-multi-auth-workspace-names.json` in the OpenCode state directory | separate serving-account quota and workspace-name caches (default `~/.local/state/opencode`; see `OPENCODE_STATE_DIR`) |
 | `~/.opencode/logs/codex-plugin/` | plugin request/debug logs |
 
 ## Related
