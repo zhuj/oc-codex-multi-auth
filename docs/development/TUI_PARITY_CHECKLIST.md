@@ -1,6 +1,6 @@
 # TUI Parity Checklist
 
-Manual QA checklist for the interactive auth dashboard (`lib/ui/auth-menu.ts`, `lib/cli.ts`) and the quota status surface (`tui.ts`). Run through it before releases that touch the auth menu, account actions, or quota display — the items below mirror the live code, so a drift here is a real regression.
+Manual QA checklist for the interactive auth dashboard (`lib/ui/auth-menu.ts`, `lib/cli.ts`) and the quota status surface (`tui-runtime.ts`, `lib/opencode-v2-tui.ts`). Run through it before releases that touch the auth menu, account actions, or quota display — the items below mirror the live code, so a drift here is a real regression.
 
 ## Dashboard Structure
 

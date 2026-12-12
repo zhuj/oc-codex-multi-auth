@@ -1,3 +1,4 @@
+import { isPersistedUserDisabled, mergeRoutingDisableNotes } from "../accounts/disabled.js";
 import {
 	extractAccountEmail,
 	extractAccountId,
@@ -35,11 +36,14 @@ type MergeableAccountRecord = {
 	lastUsed?: number;
 	addedAt?: number;
 	enabled?: boolean;
+	userDisabled?: boolean;
 	accountId?: string;
 	accountUserId?: string;
 	organizationId?: string;
 	accountIdSource?: AccountIdSource;
 	accountLabel?: string;
+	shortName?: string;
+	accountNote?: string;
 	planType?: string;
 	email?: string;
 	lastSwitchReason?: string;
@@ -97,6 +101,10 @@ export function mergeStoredAccountPair<T extends MergeableAccountRecord>(
 		target.enabled === false || source.enabled === false
 			? false
 			: target.enabled ?? source.enabled;
+	const mergedUserDisabled =
+		isPersistedUserDisabled(target) || isPersistedUserDisabled(source)
+			? true
+			: target.userDisabled ?? source.userDisabled;
 
 	const targetCoolingDownUntil =
 		typeof target.coolingDownUntil === "number" && Number.isFinite(target.coolingDownUntil)
@@ -170,6 +178,8 @@ export function mergeStoredAccountPair<T extends MergeableAccountRecord>(
 		organizationId: target.organizationId ?? source.organizationId,
 		accountIdSource: target.accountIdSource ?? source.accountIdSource,
 		accountLabel: target.accountLabel ?? source.accountLabel,
+		shortName: target.shortName ?? source.shortName,
+		accountNote: mergeRoutingDisableNotes(target.accountNote, [target, source]),
 		email: target.email ?? source.email,
 		// CRITICAL: use `??` (nullish-coalescing), not `||`. An explicit empty-string
 		// token on `newer` represents a cleared credential — must NOT silently
@@ -190,6 +200,7 @@ export function mergeStoredAccountPair<T extends MergeableAccountRecord>(
 				? newer.tokenRotatedAt
 				: older.tokenRotatedAt,
 		enabled: mergedEnabled,
+		userDisabled: mergedUserDisabled,
 		addedAt: Math.max(target.addedAt ?? 0, source.addedAt ?? 0),
 		lastUsed: Math.max(target.lastUsed ?? 0, source.lastUsed ?? 0),
 		lastSwitchReason: target.lastSwitchReason ?? source.lastSwitchReason,

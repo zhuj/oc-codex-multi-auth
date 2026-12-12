@@ -375,14 +375,14 @@ describe("runtime documentation parity", () => {
 		).sort();
 
 		expect(registeredTools).toEqual(toolFiles);
-		expect(registeredTools).toHaveLength(25);
+		expect(registeredTools).toHaveLength(26);
 
 		const docsExpectations: Array<[string, string[]]> = [
 			[
 				"docs/development/ARCHITECTURE.md",
 				[
-					"25 OpenCode tools",
-					"`codex-list`, `codex-switch`, `codex-warm`",
+					"26 OpenCode tools",
+					"`codex-list`, `codex-switch`, `codex-account-enabled`, `codex-warm`",
 					"every registered `codex-*` tool is its own file under `lib/tools/`",
 					"`CodexStatusRpc` (`status`, `listAccounts`, `switchAccount`)",
 					"`codex.switch` (`/codex-switch`)",
@@ -391,8 +391,8 @@ describe("runtime documentation parity", () => {
 			[
 				"docs/architecture.md",
 				[
-					"25 per-file factories",
-					"`codex-list`, `codex-switch`, `codex-warm`",
+					"26 per-file factories",
+					"`codex-list`, `codex-switch`, `codex-account-enabled`, `codex-warm`",
 				],
 			],
 			[
@@ -409,7 +409,7 @@ describe("runtime documentation parity", () => {
 			[
 				"lib/tools/AGENTS.md",
 				[
-					"25 `codex-*` tools",
+					"26 `codex-*` tools",
 					"codex-keychain.ts",
 				],
 			],
@@ -450,6 +450,18 @@ describe("runtime documentation parity", () => {
 		expect(configRow).toBeDefined();
 		for (const program of validPrograms) expect(configRow).toContain(program);
 		expect(readRepoFile("docs/configuration.md")).toContain("cyberAccessProgram");
+	});
+
+	it("keeps the short-name, color and sidebar example accepted without stripped fields", () => {
+		const section = readRepoFile("docs/configuration.md").split("#### Short names, colors and the account sidebar")[1];
+		const example = section?.match(/```json\n([\s\S]*?)\n```/)?.[1];
+		expect(example).toBeDefined();
+		const config: unknown = JSON.parse(example ?? "null");
+		expect(PluginConfigSchema.parse(config)).toEqual(config);
+		expect(section).toContain('"shortName": "work"');
+		for (const field of ["quotaSidebar", "quotaRefresh", "activeAccountName", "showResetTimes", "showFiveHour"]) {
+			expect(readRepoFile("docs/development/CONFIG_FIELDS.md")).toContain(`\`${field}\``);
+		}
 	});
 
 	it("keeps codex-help advertised topics aligned with implemented sections", () => {

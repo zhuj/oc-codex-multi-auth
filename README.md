@@ -7,7 +7,7 @@
 
 <img width="1227" height="702" alt="oc-codex-multi-auth OpenAI accounts picker in OpenCode — add accounts, check quotas, and per-account health" src="https://github.com/user-attachments/assets/b796eb2f-282e-468a-ba6a-acadf09d731b" />
 
-`oc-codex-multi-auth` is an OpenCode plugin that runs Codex-style GPT models on your ChatGPT Plus/Pro subscription over OAuth. It keeps a named pool of ChatGPT accounts on your machine, rotates across them per request with health- and quota-aware selection, shows quota in the TUI prompt line, and ships a 25-tool `codex-*` command kit plus a standalone CLI. Account state stays local under `~/.opencode`.
+`oc-codex-multi-auth` is an OpenCode plugin that runs Codex-style GPT models on your ChatGPT Plus/Pro subscription over OAuth. It keeps a named pool of ChatGPT accounts on your machine, rotates across them per request with health- and quota-aware selection, shows quota in the TUI prompt line, and ships a 26-tool `codex-*` command kit plus a standalone CLI. Account state stays local under `~/.opencode`.
 
 Use it when one ChatGPT account is not enough: you hit rate limits or quota windows, you split work across accounts and projects, or you run unattended agents that need JSON diagnostics and safe repair commands instead of one opaque auth file.
 
@@ -19,7 +19,7 @@ Using the official Codex CLI rather than OpenCode? The sibling project [`codex-m
 - **Rotation** — health-scored hybrid selection picks the best enabled account per request, with cooldowns, automatic token refresh, and failover on rate limits.
 - **Model catalog** — 15 base models covering 84 variants: GPT-6.1 Sol/Terra, GPT-6 Astra/Sol/Luna, the GPT-5.6 tiers, GPT-5.5, and more, routed through the stateless Codex contract (`store: false` + `reasoning.encrypted_content`).
 - **Quota in the prompt** — the TUI prompt line shows remaining quota for the serving account, the whole pool, or banked reset credits, with rotating screens.
-- **`codex-*` tools** — 25 in-session tools for switching, labeling, tagging, limits, diagnostics, and repair.
+- **`codex-*` tools** — 26 in-session tools for switching, labeling, tagging, limits, diagnostics, and repair.
 - **Standalone CLI** — the same package runs `status`, `list`, `limits`, `doctor`, and friends directly — no agent, no token cost.
 - **OpenCode V2** — OpenCode 2.0.16+ loads the plugin through a V2 adapter that shares the account pool and request pipeline.
 - **Keychain option** — `CODEX_KEYCHAIN=1` stores the pool in macOS Keychain, Windows Credential Manager, or Linux libsecret.
@@ -89,7 +89,7 @@ opencode auth login   # OpenAI -> Codex OAuth (Add account — ChatGPT Plus/Pro)
 
 `--v2` writes only a `plugins` entry and no model catalog. It refuses to run when `opencode.jsonc` exists or when `opencode.json` still has V1 `plugin` registrations. If `opencode.jsonc` exists, edit its `plugins` list manually instead of rerunning. Otherwise move/remove the V1 registrations yourself, then rerun the installer. In V2, tool names normalize to `codex_list`, `codex_switch`, and so on; `/codex-accounts` and the **Codex accounts** palette command list the pool, and **Codex quota details** shows quota. See [Troubleshooting](docs/troubleshooting.md) for V2-specific issues.
 
-Use `/codex-switch` or **Switch Codex account** in the V2 TUI to open the account picker. To select directly, use `/codex-switch 2` with the 1-based number shown by `/codex-accounts`. Both run without a model call. The selection applies to the plugin's account pool; it does not pin a session or override rotation and model-pool rules.
+Use `/codex-switch` or **Switch Codex account** in the V2 TUI to open the account picker. Disabled rows cannot be selected, and the picker rejects stale selections if the row no longer matches the account. To select an enabled account by number, use `/codex-switch 2` with the 1-based number shown by `/codex-accounts`. Neither form makes a model call. The switch applies to the plugin pool, not just this session, and does not create a routing override. The in-session `codex-switch` tool is separate; see [account automatic-routing eligibility](docs/configuration.md#account-automatic-routing-eligibility).
 
 ### Subscription image generation
 
@@ -116,12 +116,12 @@ References: [Codex image generation](https://developers.openai.com/codex/image-g
 
 ## Command map
 
-Two surfaces: **25 `codex-*` tools** inside an OpenCode session, and a standalone CLI for everything else. The full argument reference is in [docs/tools-and-cli.md](docs/tools-and-cli.md).
+Two surfaces: **26 `codex-*` tools** inside an OpenCode session, and a standalone CLI for everything else. The full argument reference is in [docs/tools-and-cli.md](docs/tools-and-cli.md).
 
 | Group | Tools | Purpose |
 | --- | --- | --- |
 | Setup | `codex-setup`, `codex-help`, `codex-next` | guided first-run checklist, help by topic, suggested next action |
-| Accounts | `codex-status`, `codex-list`, `codex-switch`, `codex-enable`, `codex-remove` | inspect the pool, pin or switch the active account, re-enable or drop entries |
+| Accounts | `codex-status`, `codex-list`, `codex-switch`, `codex-account-enabled`, `codex-enable`, `codex-remove` | inspect the pool, pin or switch the active account, include or exclude one account from automatic routing, re-enable or drop entries |
 | Identity | `codex-label`, `codex-tag`, `codex-note` | name accounts, group them with tags, attach private notes |
 | Quota | `codex-limits`, `codex-warm`, `codex-reset` | per-account and pool quota, open usage windows, banked reset credits |
 | Health | `codex-health`, `codex-doctor`, `codex-diag`, `codex-dashboard`, `codex-metrics`, `codex-refresh` | health view, diagnostics plus safe repairs, redacted snapshots, counters |
@@ -184,6 +184,18 @@ The TUI prompt line shows quota for the account that served the current session'
 - `credits`: accounts that still hold Codex credits once plan quota is gone
 
 Pass a list (`["overview", "resets"]`) to rotate screens every `rotateMs` (default 5s). Percentages read as headroom left; set `quotaDisplay: "used"` to show consumption. All layout and forecast options are documented in [docs/configuration.md](docs/configuration.md).
+
+The active footer uses compact `[work]` names set in each account's optional `shortName`
+(falling back to `[A1]`). OpenCode V2’s account sidebar shows the weekly quota
+percentage and reset countdown by default, with an option to include the 5-hour window.
+The footer and sidebar can each use host theme colors or a custom hex color, including on OpenCode 2.3+.
+
+These features share cached quota data: one pool sweep every ten minutes by
+default, with two concurrent usage reads at most and failures counted toward
+the interval. Countdown and configuration updates add no provider requests.
+Set `quotaRefresh.enabled` to `false` for cache-only display. See the
+[short-name, color and sidebar configuration](docs/configuration.md#short-names-colors-and-the-account-sidebar)
+for the complete example, independent display switches and request budget.
 
 ## Where state lives
 

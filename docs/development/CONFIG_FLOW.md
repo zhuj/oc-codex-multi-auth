@@ -11,7 +11,7 @@ How `~/.opencode/openai-codex-auth-config.json` becomes effective settings.
                     loadPluginConfig()  (lib/config.ts)
        ┌─────────────────────────────────────────────────────────────┐
        │ 1. statSync(path) → signature (mtime, ctime, size, inode)   │
-       │    unchanged        → return cached config                  │
+       │    unchanged and trusted → return cached config           │
        │ 2. readFile         → same text → keep cached config        │
        │ 3. JSON.parse       → PluginConfigSchema per-key validation │
        │    bad key dropped with warning, rest of file still applies │
@@ -24,12 +24,15 @@ How `~/.opencode/openai-codex-auth-config.json` becomes effective settings.
 
 ## Sequence
 
-1. A caller (request path in `index.ts`, TUI poll in `tui.ts`/
+1. A caller (request path in `index-runtime.ts`, TUI poll in `tui-runtime.ts`/
    `lib/opencode-v2-status.ts`, quota monitor, CLI) calls `loadPluginConfig()`.
-2. The loader stats the file. If mtime, ctime, size **and** inode match the
-   cached signature, the cached object is returned without reading.
-3. If the signature changed but the file text is identical, the cached config
-   is still returned — mtime-only touches do not re-validate.
+2. The loader stats the file. Matching mtime, ctime, size, and inode skip the
+   read only if the cached signature is trusted. A read within two seconds
+   of the newer of mtime and ctime is provisional: a rapid rewrite can leave
+   all four fields unchanged. The loader keeps reading on subsequent calls
+   until a read outside that window confirms the signature.
+3. If the text is identical, the loader keeps the cached config without
+   parsing or validating it again.
 4. New text is parsed and validated key-by-key against `PluginConfigSchema`
    (`lib/schemas.ts`): an out-of-range or wrong-typed key is dropped with a
    logged warning; the rest of the file applies. An unreadable, malformed, or
@@ -56,10 +59,10 @@ Hot-reloaded on the next request (the request path reloads config each call):
   `perProjectAccounts` (scope switch waits for in-flight requests, then moves
   the active pool; the other scope's files are left in place — not migrated)
 
-Hot-reloaded within a couple of seconds by the TUI/status polls:
+Hot-reloaded by the TUI/status polls (normally two seconds in V2; up to fifteen seconds for V1 config polling):
 
-- `quotaStatus`, `quotaDisplay`, `maskEmail`, `maskEmailInQuotaDetails`,
-  `codexTuiV2`, `codexTuiColorProfile`, `codexTuiGlyphMode`
+- `quotaStatus`, `quotaRefresh`, `quotaDisplay`, `maskEmail`, `maskEmailInQuotaDetails`,
+  `codexTuiV2`, `codexTuiColorProfile`, `codexTuiGlyphMode`; `quotaSidebar` applies only in V2.
 
 Startup-bound (read once when the auth loader initializes — restart the
 OpenCode session after changing):

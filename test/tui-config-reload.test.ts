@@ -173,6 +173,8 @@ describe("TUI status configuration reload", () => {
 			{ ...base, quotaDisplay: "used" },
 			{ ...base, maskEmail: true },
 			{ ...base, maskEmailInQuotaDetails: true },
+			{ ...base, quotaStatus: { ...base.quotaStatus, activeAccountName: "full" } },
+			{ ...base, quotaStatus: { ...base.quotaStatus, color: "accent" } },
 			{ ...base, quotaStatus: { ...base.quotaStatus, mode: "overview" } },
 			{ ...base, quotaStatus: { ...base.quotaStatus, mode: ["active", "overview"] } },
 			{ ...base, quotaStatus: { ...base.quotaStatus, rotateMs: 9_000 } },

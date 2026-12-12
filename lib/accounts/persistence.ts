@@ -19,7 +19,15 @@ import { getWorkspaceIdentityKey } from "../storage/identity.js";
 import { captureStorageScope, getStoragePath } from "../storage/state.js";
 import { nowMs } from "../utils.js";
 import { clampNonNegativeInt } from "./rate-limits.js";
-import { appendAutoDisableNote, getEnforceableMissingOAuthScopesAcross, hasMissingScopeReauthNote, type AccountState, type ManagedAccount } from "./state.js";
+import {
+	appendAutoDisableNote,
+	getEnforceableMissingOAuthScopesAcross,
+	hasAutoDisableNote,
+	hasMissingScopeReauthNote,
+	isPersistedUserDisabled,
+	type AccountState,
+	type ManagedAccount,
+} from "./state.js";
 
 const log = createLogger("accounts");
 
@@ -34,7 +42,8 @@ type PendingDisable = {
 	marker: Parameters<typeof appendAutoDisableNote>[1];
 };
 
-function applyPendingDisable(record: Pick<AccountMetadataV3, "enabled" | "accountNote">, disable: PendingDisable): void {
+function applyPendingDisable(record: Pick<AccountMetadataV3, "enabled" | "userDisabled" | "accountNote">, disable: PendingDisable): void {
+	record.userDisabled = isPersistedUserDisabled(record);
 	record.enabled = false;
 	record.accountNote = appendAutoDisableNote(record.accountNote, disable.marker);
 }
@@ -95,6 +104,7 @@ export class AccountPersistence {
 				if (getWorkspaceIdentityKey(account) !== identity) continue;
 				// Same required-scope rule a fresh load applies to this grant.
 				if (getEnforceableMissingOAuthScopesAcross([record.oauthScope, account.oauthScope]).length > 0) continue;
+				peer.state.adoptUserDisabled(account, isPersistedUserDisabled(record));
 				account.enabled = record.enabled;
 				account.accountNote = record.accountNote;
 				// Other cooldowns are fresh evidence this enable did not touch.
@@ -145,6 +155,12 @@ export class AccountPersistence {
 	}
 
 	async saveToDisk(repairScopes = false): Promise<void> {
+		const userDisabledBaselineByIdentity = new Map(
+			this.state.accounts.map((account) => [
+				getWorkspaceIdentityKey(account),
+				this.state.getUserDisabledBaseline(account),
+			]),
+		);
 		const activeIndexByFamily: Partial<Record<ModelFamily, number>> = {};
 		for (const family of MODEL_FAMILIES) {
 			const raw = this.state.currentAccountIndexByFamily[family];
@@ -171,6 +187,7 @@ export class AccountPersistence {
 				oauthScope: account.oauthScope,
 				tokenRotatedAt: account.tokenRotatedAt,
 				enabled: account.enabled === false ? false : undefined,
+				userDisabled: account.userDisabled || account.enabled === false ? account.userDisabled : undefined,
 				addedAt: account.addedAt,
 				lastUsed: account.lastUsed,
 				lastSwitchReason: account.lastSwitchReason,
@@ -223,6 +240,11 @@ export class AccountPersistence {
 				// account matches.
 				this.applyDiskQuotaClearTombstones(storage, current);
 				this.adoptLongerDiskRateLimits(storage, current);
+				this.adoptNewerDiskUserPreferences(
+					storage,
+					current,
+					userDisabledBaselineByIdentity,
+				);
 				this.adoptNewerDiskCredentials(storage, current);
 				const mineByIdentity = new Map(
 					storage.accounts.map((account) => [getWorkspaceIdentityKey(account), account]),
@@ -234,8 +256,10 @@ export class AccountPersistence {
 						return !mine || getWorkspaceIdentityKey(account) !== getWorkspaceIdentityKey(mine);
 					});
 				storage.accounts = current.accounts.map((account) => {
-					const mine = mineByIdentity.get(getWorkspaceIdentityKey(account));
-					if (!mine) return account;
+					const local = mineByIdentity.get(getWorkspaceIdentityKey(account));
+					if (!local) return account;
+					// Only disk owns short names; a rotation save must preserve edits and deletions.
+					const mine = account.shortName === undefined ? local : { ...local, shortName: account.shortName };
 					// Take persisted enabled state from disk unless this manager just
 					// disabled the account — and then only while the disk record still
 					// carries the credential that failed. A rotated token means a
@@ -243,15 +267,21 @@ export class AccountPersistence {
 					// not put it back out of rotation.
 					const disable = pendingDisables.get(getWorkspaceIdentityKey(account));
 					if (disable?.refreshToken === account.refreshToken) {
-						const disabled = { ...mine, accountNote: account.accountNote };
+						const disabled = { ...mine, userDisabled: mine.userDisabled ?? false, accountNote: account.accountNote };
 						applyPendingDisable(disabled, disable);
 						return disabled;
 					}
-					if (repairScopes && account.enabled === false &&
+					// An operator preference does not override a temporary disable.
+					if (mine.userDisabled === true) return { ...mine, enabled: false, accountNote: account.accountNote };
+					if (isPersistedUserDisabled(account) && !hasAutoDisableNote(account.accountNote) &&
+						!hasMissingScopeReauthNote(account.accountNote)) {
+						return { ...mine, accountNote: account.accountNote };
+					}
+					if (repairScopes && account.enabled === false && !hasAutoDisableNote(account.accountNote) &&
 						hasMissingScopeReauthNote(account.accountNote) && mine.enabled !== false) {
 						return { ...mine, enabled: true, accountNote: mine.accountNote };
 					}
-					return { ...mine, enabled: account.enabled, accountNote: account.accountNote };
+					return { ...mine, enabled: account.enabled, userDisabled: account.enabled === false ? false : mine.userDisabled, accountNote: account.accountNote };
 				});
 				// Membership comes from disk, but accounts this manager added in
 				// memory are additions, not removals-in-waiting: append whichever
@@ -278,6 +308,13 @@ export class AccountPersistence {
 			this.deliverDisables(storage.accounts, pendingDisables);
 			this.clearSavedDisables(pendingDisables);
 			this.state.consumeAddedAccountIdentities();
+			const savedPreferences = new Map(storage.accounts.map((record) => [
+				getWorkspaceIdentityKey(record), isPersistedUserDisabled(record),
+			]));
+			for (const account of this.state.accounts) {
+				const saved = savedPreferences.get(getWorkspaceIdentityKey(account));
+				if (saved !== undefined) this.state.markUserDisabledSaved(account, saved);
+			}
 		}));
 	}
 
@@ -285,6 +322,39 @@ export class AccountPersistence {
 		for (const [identity, disable] of saved) {
 			if (this.pendingDisabledAccounts.get(identity) === disable) this.pendingDisabledAccounts.delete(identity);
 		}
+	}
+
+	private adoptNewerDiskUserPreferences(
+		outgoing: AccountStorageV3,
+		disk: AccountStorageV3,
+		baselineByIdentity: ReadonlyMap<string, boolean>,
+	): void {
+		const diskByIdentity = new Map<string, AccountMetadataV3>();
+		for (const record of disk.accounts) {
+			diskByIdentity.set(getWorkspaceIdentityKey(record), record);
+		}
+
+		for (const mine of outgoing.accounts) {
+			const identity = getWorkspaceIdentityKey(mine);
+			const theirs = diskByIdentity.get(identity);
+			const live = this.state.accounts.find(
+				(candidate) => getWorkspaceIdentityKey(candidate) === identity,
+			);
+			if (!theirs || !live) continue;
+			const diskUserDisabled = isPersistedUserDisabled(theirs);
+			if (diskUserDisabled === baselineByIdentity.get(identity)) continue;
+
+			this.state.adoptUserDisabled(live, diskUserDisabled);
+			this.copyUserPreferenceToStorage(mine, live);
+		}
+	}
+
+	private copyUserPreferenceToStorage(
+		stored: AccountMetadataV3,
+		account: ManagedAccount,
+	): void {
+		stored.enabled = account.enabled === false ? false : undefined;
+		stored.userDisabled = account.userDisabled ? true : undefined;
 	}
 
 	/**

@@ -76,6 +76,7 @@ import {
 	getRetryProfile,
 	getRetryBudgetOverrides,
 	getRateLimitToastDebounceMs,
+	getRateLimitJitterFactor,
 	getRetryAllAccountsMaxRetries,
 	getRetryAllAccountsMaxWaitMs,
 	getRetryAllAccountsRateLimited,
@@ -157,6 +158,8 @@ import {
 import {
 	describeDisabledReason,
 	hasAutoDisableNote,
+	hasMissingScopeReauthNote,
+	isPersistedUserDisabled,
 	stripAutoDisableNote,
 } from "./lib/accounts/state.js";
 import {
@@ -310,7 +313,6 @@ import {
 	type CreditsBalance,
 } from "./lib/codex-credits.js";
 import {
-	clearTuiQuotaSnapshot,
 	createTuiQuotaSnapshot,
 	parseTuiQuotaSnapshotFromHeaders,
 	writeSessionQuotaEntry,
@@ -1024,16 +1026,6 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 			index: number;
 			email?: string;
 			accountLabel?: string;
-		};
-
-		const clearPromptQuotaCache = async (): Promise<void> => {
-			try {
-				await clearTuiQuotaSnapshot();
-			} catch (error) {
-				logDebug(
-					`[${PLUGIN_NAME}] Failed to clear TUI quota cache: ${error instanceof Error ? error.message : String(error)}`,
-				);
-			}
 		};
 
 		const recordPromptQuotaHeaders = async (
@@ -1937,6 +1929,17 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 		};
 
 		let accountCacheGeneration = 0;
+		let manualAccountOverride: { identity: string; pool: ReturnType<typeof captureStorageScope> } | null = null;
+		const applyManualAccountOverride = (manager: AccountManager): void => {
+			const override = manualAccountOverride;
+			if (!override) return;
+			const account = override.pool.isCurrent()
+				? manager.getAccountsSnapshot().find((candidate) =>
+					candidate.userDisabled && getWorkspaceIdentityKey(candidate) === override.identity)
+				: undefined;
+			if (!account) manualAccountOverride = null;
+			manager.setManualAccountOverride(account?.index ?? null);
+		};
 		let runtimeDisposed = false;
 		const invalidateAccountManagerCache = (clearedSnapshots?: Readonly<AccountStorageV3["accounts"]>): void => {
 			accountCacheGeneration++;
@@ -2040,6 +2043,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 					return;
 				}
 				cancelEmptyReloadRetry();
+				applyManualAccountOverride(reloadedManager);
 				cachedAccountManager = reloadedManager;
 				accountManagerPromise = Promise.resolve(reloadedManager);
 				// Dispose only after the replacement is installed so we never leak
@@ -2060,45 +2064,80 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 		 * retires before its flush, so a queued save cannot write its stale copy
 		 * of the edited records back.
 		 */
+		const reloadAfterAccountWrite = async (
+			pool: ReturnType<typeof captureStorageScope>,
+			generation: number,
+		): Promise<void> => {
+			const previous = cachedAccountManager;
+			const stillCurrent = () => !runtimeDisposed && pool.isCurrent() &&
+				generation === accountCacheGeneration && previous === cachedAccountManager;
+			if (!previous || !stillCurrent()) return;
+			previous.disposeShutdownHandler();
+			try {
+				await previous.flushPendingSave();
+			} catch (error) {
+				// Retired saves use the volatile merge, so a retry still lands
+				// queued disables without restoring stale metadata.
+				previous.saveToDiskDebounced();
+				logWarn(
+					`Failed to flush pending save while reloading account manager: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+			try {
+				const reloaded = await AccountManager.loadFromDisk();
+				if (!stillCurrent()) {
+					reloaded.disposeShutdownHandler();
+					return;
+				}
+				cancelEmptyReloadRetry();
+				applyManualAccountOverride(reloaded);
+				cachedAccountManager = reloaded;
+				accountManagerPromise = Promise.resolve(reloaded);
+			} catch (error) {
+				// The write is durable. Drop the retired manager so the next
+				// request loads it instead of serving the old copy.
+				if (stillCurrent()) {
+					cachedAccountManager = null;
+					accountManagerPromise = null;
+				}
+				logWarn(
+					`Failed to reload account manager after an account write: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+		};
+
 		const reloadAccountManagerAfterWrite = (): Promise<void> => {
 			const pool = captureStorageScope();
 			const generation = accountCacheGeneration;
-			return enqueueAccountManagerUpdate(async () => {
-				const previous = cachedAccountManager;
-				const stillCurrent = () => !runtimeDisposed && pool.isCurrent() &&
-					generation === accountCacheGeneration && previous === cachedAccountManager;
-				if (!previous || !stillCurrent()) return;
-				previous.disposeShutdownHandler();
-				try {
-					await previous.flushPendingSave();
-				} catch (error) {
-					// Retired saves use the volatile merge, so a retry still lands
-					// queued disables without restoring stale metadata.
-					previous.saveToDiskDebounced();
-					logWarn(
-						`Failed to flush pending save while reloading account manager: ${error instanceof Error ? error.message : String(error)}`,
-					);
+			return enqueueAccountManagerUpdate(() => pool.run(() => reloadAfterAccountWrite(pool, generation)));
+		};
+
+		const withAccountManagerMutation = <T>(
+			mutation: () => Promise<T>,
+			shouldReload: (result: T) => boolean,
+		): Promise<T> => {
+			const pool = captureStorageScope();
+			const generation = accountCacheGeneration;
+			const assertCurrent = (): void => {
+				if (runtimeDisposed || !pool.isCurrent() || generation !== accountCacheGeneration) {
+					throw new Error("The account pool changed; retry the account update.");
 				}
+			};
+			return enqueueAccountManagerUpdate(() => pool.run(async () => {
+				assertCurrent();
+				const loading = accountManagerPromise;
+				const previous = cachedAccountManager ?? await loading?.catch(() => null);
+				// Drain earlier saves before mutating, and retire before any post-write flush.
 				try {
-					const reloaded = await AccountManager.loadFromDisk();
-					if (!stillCurrent()) {
-						reloaded.disposeShutdownHandler();
-						return;
-					}
-					cachedAccountManager = reloaded;
-					accountManagerPromise = Promise.resolve(reloaded);
-				} catch (error) {
-					// The write is durable. Drop the retired manager so the next
-					// request loads it instead of serving the old copy.
-					if (stillCurrent()) {
-						cachedAccountManager = null;
-						accountManagerPromise = null;
-					}
-					logWarn(
-						`Failed to reload account manager after an account write: ${error instanceof Error ? error.message : String(error)}`,
-					);
+					await previous?.flushPendingSave();
+				} catch {
+					logWarn("Failed to flush a pending save before an account update");
 				}
-			});
+				assertCurrent();
+				const result = await mutation();
+				if (shouldReload(result)) await reloadAfterAccountWrite(pool, generation);
+				return result;
+			}));
 		};
 
 		/**
@@ -2127,6 +2166,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 					return;
 				}
 				cancelEmptyReloadRetry();
+				applyManualAccountOverride(reloaded);
 				cachedAccountManager = reloaded;
 				accountManagerPromise = Promise.resolve(reloaded);
 			} catch (error) {
@@ -2278,6 +2318,8 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 					outgoing.disposeShutdownHandler(true);
 					retired = outgoing;
 				}
+				cancelEmptyReloadRetry();
+				applyManualAccountOverride(reloaded);
 				cachedAccountManager = reloaded;
 				accountManagerPromise = Promise.resolve(reloaded);
 				observedAccountsDigest = digest;
@@ -2450,40 +2492,17 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
                         }
 
                         const index = props.index ?? props.accountIndex;
-                        if (typeof index === "number") {
-                                const storage = await loadAccounts();
-                                if (!storage || index < 0 || index >= storage.accounts.length) {
-                                        return;
-                                }
-
-                                const now = Date.now();
-                                const account = storage.accounts[index];
-								if (!account) return;
-								const identityKey = getWorkspaceIdentityKey(account);
-								await withAccountStorageTransaction(async (current, persist) => {
-									if (!current) return;
-									const currentIndex = current.accounts.findIndex(
-										(candidate) => getWorkspaceIdentityKey(candidate) === identityKey,
-									);
-									const currentAccount = current.accounts[currentIndex];
-									if (!currentAccount || currentIndex < 0) return;
-									currentAccount.lastUsed = now;
-									currentAccount.lastSwitchReason = "rotation";
-									current.activeIndex = currentIndex;
-									current.activeIndexByFamily = current.activeIndexByFamily ?? {};
-									for (const family of MODEL_FAMILIES) {
-										current.activeIndexByFamily[family] = currentIndex;
-									}
-									await persist(current);
-								});
-								await clearPromptQuotaCache();
-
-								// Reload manager from disk so we don't overwrite newer rotated
-								// refresh tokens with stale in-memory state.
-								await reloadCachedAccountManager();
-
-                                await showToast(`Switched to account ${index + 1}`, "info");
-                        }
+						if (typeof index === "number") {
+							const pool = captureStorageScope();
+							const storage = await pool.run(loadAccounts);
+							const account = storage?.accounts[index];
+							if (!account || !pool.isCurrent()) return;
+							const outcome = await pool.run(() => switchAccount(index + 1, {
+								fingerprint: createUsageAccountFingerprint(account),
+								allowUserDisabled: true,
+							}));
+							if (outcome.kind === "ok") await showToast(`Switched to account ${index + 1}`, "info");
+						}
                 }
           } catch (error) {
                 logDebug(`[${PLUGIN_NAME}] Event handler error: ${error instanceof Error ? error.message : String(error)}`);
@@ -2504,6 +2523,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 					return cachedAccountManager;
 				},
 				set current(value) {
+					if (value) applyManualAccountOverride(value);
 					cachedAccountManager = value;
 				},
 			},
@@ -2517,6 +2537,18 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 			},
 			reloadCachedAccountManager,
 			reloadAccountManagerAfterWrite,
+			withAccountManagerMutation,
+			manualAccountOverrideIdentityRef: {
+				get current() {
+					return manualAccountOverride?.pool.isCurrent() ? manualAccountOverride.identity : null;
+				},
+				set current(identity) {
+					const pool = captureStorageScope();
+					if (!pool.isCurrent()) return;
+					if (manualAccountOverride) cachedAccountManager?.setManualAccountOverride(null);
+					manualAccountOverride = identity === null ? null : { identity, pool };
+				},
+			},
 			runtimeMetrics,
 			beginnerSafeModeRef: {
 				get current() {
@@ -2666,6 +2698,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 						// successor's state.
 						loadedManager.disposeShutdownHandler();
 					} else {
+						applyManualAccountOverride(loadedManager);
 						cachedAccountManager = loadedManager;
 					}
 					let accountManager = cachedAccountManager ?? loadedManager;
@@ -2677,6 +2710,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 						const adopted = await AccountManager.loadFromDisk(authFallback);
 						if (cachedAccountManager === accountManager) {
 							accountManager.disposeShutdownHandler();
+							applyManualAccountOverride(adopted);
 							cachedAccountManager = adopted;
 							accountManagerPromise = Promise.resolve(adopted);
 							accountManager = adopted;
@@ -2847,6 +2881,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 								// flight: adopt the cache and retire the stale load.
 								loadedManager.disposeShutdownHandler();
 							} else if (!cachedAccountManager) {
+								applyManualAccountOverride(loadedManager);
 								cachedAccountManager = loadedManager;
 							}
 						}
@@ -2865,6 +2900,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 							runtimeMetrics.retryBudgetLimits = { ...retryBudgetLimits };
 							const tokenRefreshSkewMs = getTokenRefreshSkewMs(pluginConfig);
 							const rateLimitToastDebounceMs = getRateLimitToastDebounceMs(pluginConfig);
+							const rateLimitJitterFactor = getRateLimitJitterFactor(pluginConfig);
 							const retryAllAccountsRateLimited = beginnerSafeMode ? false : getRetryAllAccountsRateLimited(pluginConfig);
 							const retryAllAccountsMaxWaitMs = getRetryAllAccountsMaxWaitMs(pluginConfig);
 							// See INTERACTIVE_ALL_LIMITED_CEILING_MS: configured `0`
@@ -3349,9 +3385,13 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 							const incumbent = accountManager;
 							scheduleEmptyReloadRetry(() => repopulateAccountManagerCache(incumbent));
 						} else {
+							applyManualAccountOverride(reloaded);
 							cachedAccountManager = reloaded;
 							accountManager = reloaded;
 						}
+						}
+						if (manualAccountOverride && !manualAccountOverride.pool.isCurrent()) {
+							applyManualAccountOverride(accountManager);
 						}
 						const accountCount = accountManager.getAccountCount();
 						const attempted = new Set<number>();
@@ -4467,7 +4507,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 																																			accountManager.markToastShown(account.index);
 								}
 
-															await sleep(addJitter(Math.max(MIN_BACKOFF_MS, delayMs), 0.2));
+															await sleep(addJitter(Math.max(MIN_BACKOFF_MS, delayMs), rateLimitJitterFactor));
 															continue;
 																																}
 
@@ -4894,7 +4934,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 						const enabledInScopeAccounts = accountManager.getAccountsSnapshot().filter((candidate) => {
 							if (strictAccountPool && !isPoolMember(candidate.index)) return false;
 							const entry = traversalEndExplainability.find((item) => item.index === candidate.index);
-							return entry?.enabled !== false;
+							return entry?.enabled !== false || entry.manualOverride === true;
 						});
 						const allEnabledInScopeUnsupported = enabledInScopeAccounts.length > 0 &&
 							enabledInScopeAccounts.every((candidate) => isKnownUnsupported(candidate));
@@ -4938,7 +4978,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 								.getSelectionExplainability(modelFamily, model)
 								.filter((entry) => {
 									const poolAccount = poolAccountsByIndex.get(entry.index);
-									return entry.enabled && poolIndices.has(entry.index) &&
+									return (entry.enabled || entry.manualOverride) && poolIndices.has(entry.index) &&
 										(!daybreakRequested || (poolAccount !== undefined && !isKnownUnsupported(poolAccount)));
 								});
 							const poolUpstreamBlocked = enabledPoolSelection.length > 0 && enabledPoolSelection.every(
@@ -5036,10 +5076,12 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 								// must not render as one — a leftover auth-failure cooldown
 								// would otherwise report "all rate-limited" forever (#288).
 								const configuredAccounts = accountManager.getAccountsSnapshot();
+								const selection = count > 0 ? accountManager.getSelectionExplainability(modelFamily, model) : [];
+								const manualOverrideIndices = new Set(selection.filter((entry) => entry.manualOverride).map((entry) => entry.index));
 								const allDisabled =
 									count > 0 &&
 									configuredAccounts.length > 0 &&
-									configuredAccounts.every((entry) => entry.enabled === false);
+									configuredAccounts.every((entry) => entry.enabled === false && !manualOverrideIndices.has(entry.index));
 								const allAutoDisabled =
 									allDisabled &&
 									configuredAccounts.every((entry) =>
@@ -5058,13 +5100,11 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 									).length;
 
 								const configuredAccountsByIndex = new Map(configuredAccounts.map((configuredAccount) => [configuredAccount.index, configuredAccount]));
-								const enabledSelection = count > 0 ? accountManager
-									.getSelectionExplainability(modelFamily, model)
-									.filter((entry) => {
-										const configuredAccount = configuredAccountsByIndex.get(entry.index);
-										return entry.enabled &&
-											(!daybreakRequested || (configuredAccount !== undefined && !isKnownUnsupported(configuredAccount)));
-									}) : [];
+								const enabledSelection = selection.filter((entry) => {
+									const configuredAccount = configuredAccountsByIndex.get(entry.index);
+									return (entry.enabled || entry.manualOverride) &&
+										(!daybreakRequested || (configuredAccount !== undefined && !isKnownUnsupported(configuredAccount)));
+								});
 								const upstreamBlocked = enabledSelection.length > 0 && enabledSelection.every(
 									(entry) => entry.rateLimitedUntil !== undefined || entry.quotaExhaustedUntil !== undefined,
 								);
@@ -5080,7 +5120,9 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 								const availabilityMessage = upstreamBlocked
 									? `All ${enabledSelection.length} enabled account(s) are rate-limited or quota-exhausted upstream.`
 									: `No enabled account is currently selectable${blockDetails ? ` (${blockDetails})` : ""}.`;
-								const disabledCount = configuredAccounts.filter((entry) => entry.enabled === false).length;
+								const disabledCount = configuredAccounts.filter((entry) =>
+									entry.enabled === false && !manualOverrideIndices.has(entry.index),
+								).length;
 								const disabledDetail = disabledCount > 0 ? ` ${disabledCount} configured account(s) are disabled.` : "";
 
 								// Every enabled account has an active upstream block. Before waiting out a
@@ -5182,7 +5224,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 									const countdownCredits = upstreamBlocked ? describeCreditsWhenOutOfQuota() : "";
 									const countdownMessage = `${availabilityMessage}${disabledDetail}${countdownCredits} Waiting`;
 									await sleepWithCountdown(
-										addJitter(waitMs, 0.2),
+										addJitter(waitMs, rateLimitJitterFactor),
 										countdownMessage,
 										undefined,
 										probeUpstreamBlockLifted,
@@ -5940,9 +5982,12 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 									const now = Date.now();
 									const activeIndex = resolveActiveIndex(workingStorage, "codex");
 									const existingAccounts = workingStorage.accounts.map((account, index) => {
-										let status: "active" | "ok" | "rate-limited" | "cooldown" | "disabled";
-										if (account.enabled === false) {
-											status = "disabled";
+										const userDisabled = isPersistedUserDisabled(account);
+										let status: "active" | "ok" | "rate-limited" | "cooldown" | "user-disabled" | "temporarily-disabled";
+										if (userDisabled) {
+											status = "user-disabled";
+										} else if (account.enabled === false) {
+											status = "temporarily-disabled";
 										} else if (
 											typeof account.coolingDownUntil === "number" &&
 											account.coolingDownUntil > now
@@ -5966,6 +6011,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 											status,
 											isCurrentAccount: index === activeIndex,
 											enabled: account.enabled !== false,
+											userDisabled,
 										};
 									});
 
@@ -6031,30 +6077,32 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 										const target = workingStorage.accounts[menuResult.toggleAccountIndex];
 										if (target) {
 											const identityKey = getWorkspaceIdentityKey(target);
-											let enabled = target.enabled !== false;
-											await withAccountStorageTransaction(async (current, persist) => {
+											let enabled = !isPersistedUserDisabled(target);
+											await withAccountManagerMutation(() => withAccountStorageTransaction(async (current, persist) => {
 												const currentTarget = current?.accounts.find(
 													(candidate) => getWorkspaceIdentityKey(candidate) === identityKey,
 												);
-												if (!current || !currentTarget) return;
-												currentTarget.enabled = currentTarget.enabled === false;
-												enabled = currentTarget.enabled;
-												// Enabling by hand must shed the plugin's auto-disable
-												// attribution or the account stays marked as
-												// machine-disabled after the operator chose it.
+												if (!current || !currentTarget) return false;
+												enabled = isPersistedUserDisabled(currentTarget);
 												if (enabled) {
-													currentTarget.accountNote = stripAutoDisableNote(
-														currentTarget.accountNote,
-													);
+													delete currentTarget.userDisabled;
+													if (!hasMissingScopeReauthNote(currentTarget.accountNote)) delete currentTarget.enabled;
+													currentTarget.accountNote = stripAutoDisableNote(currentTarget.accountNote);
 													if (currentTarget.cooldownReason === "auth-failure") {
 														delete currentTarget.coolingDownUntil;
 														delete currentTarget.cooldownReason;
 													}
+												} else {
+													currentTarget.userDisabled = true;
+													currentTarget.enabled = false;
 												}
 												await persist(current);
 												if (enabled) AccountManager.applyManualEnable(currentTarget);
-											});
-											invalidateAccountManagerCache();
+												if (ctx.manualAccountOverrideIdentityRef.current === identityKey) {
+													ctx.manualAccountOverrideIdentityRef.current = null;
+												}
+												return true;
+											}), (changed) => changed);
 											console.log(
 												`\n${resolveDisplayEmail(target.email, maskEmailEnabled) ?? `Account ${menuResult.toggleAccountIndex + 1}`} ${enabled ? "enabled" : "disabled"}.\n`,
 												);

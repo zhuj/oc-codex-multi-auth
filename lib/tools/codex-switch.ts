@@ -7,6 +7,13 @@ import { tool, type ToolDefinition } from "@opencode-ai/plugin/tool";
 import { loadAccounts, withAccountStorageTransaction } from "../storage.js";
 import { captureStorageScope } from "../storage/state.js";
 import { AccountManager } from "../accounts.js";
+import { getWorkspaceIdentityKey } from "../storage/identity.js";
+import {
+	getEnforceableMissingOAuthScopesAcross,
+	hasAutoDisableNote,
+	hasMissingScopeReauthNote,
+	isPersistedUserDisabled,
+} from "../accounts/state.js";
 import { logWarn } from "../logger.js";
 import { createUsageAccountFingerprint } from "../codex-usage.js";
 import { MODEL_FAMILIES } from "../prompts/codex.js";
@@ -23,7 +30,7 @@ type SwitchOutcome =
 	| { kind: "invalid"; accountCount: number }
 	| { kind: "disabled" | "changed" }
 	| { kind: "save-failed"; label: string }
-	| { kind: "ok"; label: string; retiredManager: AccountManager | null };
+	| { kind: "ok"; label: string; retiredManager: AccountManager | null; overrideIdentity: string | null };
 
 export function createAccountManagerUpdateQueue() {
 	let pending: Promise<void> = Promise.resolve();
@@ -35,11 +42,11 @@ export function createAccountManagerUpdateQueue() {
 }
 
 export function createCodexAccountSwitcher(ctx: ToolContext, enqueue = createAccountManagerUpdateQueue()) {
-	type Selection = { fingerprint?: string; signal: AbortSignal };
+	type Selection = { fingerprint?: string; signal?: AbortSignal; allowUserDisabled?: boolean };
 	async function apply(index: number, selection: Selection | undefined, isCurrent: () => boolean) {
 		// An in-flight bootstrap can finish with the old selection (and may
 		// itself write repairs). Let it settle before taking the storage lease.
-		selection?.signal.throwIfAborted();
+		selection?.signal?.throwIfAborted();
 		if (!isCurrent()) return { kind: "changed" as const };
 		for (let load = ctx.accountManagerPromiseRef.current; load && !ctx.cachedAccountManagerRef.current;
 			load = ctx.accountManagerPromiseRef.current) {
@@ -75,7 +82,7 @@ export function createCodexAccountSwitcher(ctx: ToolContext, enqueue = createAcc
 	}
 	async function publish(index: number, selection: Selection | undefined, isCurrent: () => boolean) {
 		const outcome = await withAccountStorageTransaction<SwitchOutcome>(async (current, persist) => {
-			selection?.signal.throwIfAborted();
+			selection?.signal?.throwIfAborted();
 			if (!isCurrent()) return { kind: "changed" };
 			const targetIndex = index - 1;
 			const account = current?.accounts[targetIndex];
@@ -87,7 +94,13 @@ export function createCodexAccountSwitcher(ctx: ToolContext, enqueue = createAcc
 			}
 			const incumbent = ctx.cachedAccountManagerRef.current;
 			const acknowledgeDisables = incumbent?.stagePendingDisables(current.accounts);
-			if (account.enabled === false) return { kind: "disabled" };
+			const manuallySelectable = selection?.allowUserDisabled === true &&
+				isPersistedUserDisabled(account) && !hasAutoDisableNote(account.accountNote) &&
+				!hasMissingScopeReauthNote(account.accountNote) &&
+				getEnforceableMissingOAuthScopesAcross([account.oauthScope]).length === 0;
+			if ((account.enabled === false || isPersistedUserDisabled(account)) && !manuallySelectable) {
+				return { kind: "disabled" };
+			}
 
 			account.lastUsed = Date.now();
 			account.lastSwitchReason = "rotation";
@@ -113,10 +126,12 @@ export function createCodexAccountSwitcher(ctx: ToolContext, enqueue = createAcc
 			if (!isCurrent()) return { kind: "changed" };
 			const retiredManager = ctx.cachedAccountManagerRef.current;
 			retiredManager?.disposeShutdownHandler();
-			return { kind: "ok", label, retiredManager };
+			const overrideIdentity = manuallySelectable ? getWorkspaceIdentityKey(account) : null;
+			ctx.manualAccountOverrideIdentityRef.current = overrideIdentity;
+			return { kind: "ok", label, retiredManager, overrideIdentity };
 		});
 		if (outcome.kind !== "ok") return outcome;
-		const { retiredManager } = outcome;
+		const { retiredManager, overrideIdentity } = outcome;
 
 		try {
 			await clearTuiQuotaSnapshot();
@@ -149,7 +164,10 @@ export function createCodexAccountSwitcher(ctx: ToolContext, enqueue = createAcc
 					reloadedManager.disposeShutdownHandler();
 					throw new Error("The selection was saved, but the active account could not be confirmed.");
 				}
-				selectedDisabled = active.enabled === false;
+				selectedDisabled = active.enabled === false && (overrideIdentity === null ||
+					getWorkspaceIdentityKey(active) !== overrideIdentity ||
+					!active.userDisabled || hasAutoDisableNote(active.accountNote) ||
+					hasMissingScopeReauthNote(active.accountNote));
 			}
 		} catch (error) {
 			// The disk switch is durable. Let the next request retry loading
@@ -160,6 +178,7 @@ export function createCodexAccountSwitcher(ctx: ToolContext, enqueue = createAcc
 			}
 			throw error;
 		}
+		if (selectedDisabled) ctx.manualAccountOverrideIdentityRef.current = null;
 		ctx.cachedAccountManagerRef.current = reloadedManager;
 		ctx.accountManagerPromiseRef.current = Promise.resolve(reloadedManager);
 		return selectedDisabled ? { kind: "saved-disabled" as const } : { kind: "ok" as const, label: outcome.label };
@@ -197,7 +216,8 @@ export function createCodexSwitchTool(ctx: ToolContext, switchAccount: ReturnTyp
 			// withAccountStorageTransaction against a freshly re-read snapshot so
 			// a concurrent save (e.g. a rotation persisting rate-limit state)
 			// between this read and the eventual save can't be clobbered.
-			const initialStorage = await loadAccounts();
+			const pool = captureStorageScope();
+			const initialStorage = await pool.run(loadAccounts);
 			if (!initialStorage || initialStorage.accounts.length === 0) {
 				if (ui.v2Enabled) {
 					return [
@@ -246,7 +266,12 @@ export function createCodexSwitchTool(ctx: ToolContext, switchAccount: ReturnTyp
 				resolvedIndex = selectedIndex + 1;
 			}
 
-			const outcome = await switchAccount(resolvedIndex);
+			const initialTarget = initialStorage.accounts[resolvedIndex - 1];
+			if (!pool.isCurrent()) return "Account selection changed.";
+			const outcome = await pool.run(() => switchAccount(resolvedIndex, {
+				fingerprint: initialTarget ? createUsageAccountFingerprint(initialTarget) : undefined,
+				allowUserDisabled: true,
+			}));
 
 			if (outcome.kind === "invalid") {
 				if (ui.v2Enabled) {
@@ -289,6 +314,7 @@ export function createCodexSwitchTool(ctx: ToolContext, switchAccount: ReturnTyp
 			}
 
 			if (outcome.kind === "disabled") return `Account ${resolvedIndex} is disabled.`;
+			if (outcome.kind === "saved-disabled") return `Account ${resolvedIndex} was selected, but is now disabled.`;
 			if (outcome.kind !== "ok") return "Account selection changed.";
 
 			if (ui.v2Enabled) {

@@ -34,6 +34,7 @@ describe("Codex account switch transaction", () => {
 			formatCommandAccountLabel: () => "Fixture",
 			resolveMaskEmail: () => true,
 			cachedAccountManagerRef: { current: { disposeShutdownHandler: retire, flushPendingSave: async () => {}, stagePendingDisables: () => () => {} } },
+			manualAccountOverrideIdentityRef: { current: null },
 			accountManagerPromiseRef: { current: null },
 		} as unknown as ToolContext;
 	});
@@ -128,12 +129,14 @@ describe("Codex account switch transaction", () => {
 
 	it("leaves the committed selection intact and allows another load after a stale readback", async () => {
 		const dispose = vi.fn();
+		ctx.manualAccountOverrideIdentityRef.current = "previous-workspace";
 		mocks.reload.mockResolvedValueOnce({ getCurrentAccount: () => ({ index: 0 }), disposeShutdownHandler: dispose });
 		await expect(createCodexAccountSwitcher(ctx)(2, { signal })).rejects.toThrow("could not be confirmed");
 		expect(pool.activeIndex).toBe(1);
 		expect(dispose).toHaveBeenCalledOnce();
 		expect(ctx.cachedAccountManagerRef.current).toBeNull();
 		expect(ctx.accountManagerPromiseRef.current).toBeNull();
+		expect(ctx.manualAccountOverrideIdentityRef.current).toBeNull();
 	});
 
 	it("does not write a different or disabled account after the picker opens", async () => {
@@ -148,6 +151,19 @@ describe("Codex account switch transaction", () => {
 		expect(pool.activeIndex).toBe(0);
 		expect(mocks.persist).not.toHaveBeenCalled();
 		expect(mocks.clear).not.toHaveBeenCalled();
+	});
+
+	it("keeps an operator-disabled explicit switch local without clearing the saved preference", async () => {
+		const account = pool.accounts[1]!;
+		account.enabled = false;
+		account.userDisabled = true;
+		mocks.reload.mockResolvedValueOnce({ getCurrentAccount: () => ({ ...account, index: 1 }) });
+		const result = await createCodexSwitchTool(ctx, createCodexAccountSwitcher(ctx)).execute({ index: 2 }, {} as never);
+		expect(result).toContain("Fixture");
+		expect(mocks.persist).toHaveBeenCalledOnce();
+		expect(pool.activeIndex).toBe(1);
+		expect(account).toMatchObject({ enabled: false, userDisabled: true });
+		expect(ctx.manualAccountOverrideIdentityRef.current).not.toBeNull();
 	});
 
 	it("distinguishes a disable after the selection was saved from a rejected selection", async () => {

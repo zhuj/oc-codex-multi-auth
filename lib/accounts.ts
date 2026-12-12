@@ -157,7 +157,16 @@ export class AccountManager {
 		model?: string | null,
 		now = nowMs(),
 	): AccountSelectionExplainability[] {
-		return this.state.getSelectionExplainability(family, model, now);
+		return this.state.getSelectionExplainability(family, model, now).map((entry) => {
+			const account = this.state.accounts[entry.index];
+			return account && this.rotation.hasManualAccountOverride(account)
+				? {
+					...entry,
+					manualOverride: true,
+					eligible: entry.reasons.every((reason) => reason === "disabled" || reason === "user-disabled"),
+				}
+				: entry;
+		});
 	}
 
 	setActiveIndex(index: number): ManagedAccount | null {
@@ -311,6 +320,10 @@ export class AccountManager {
 					excludedIndices,
 				);
 		}
+	}
+
+	setManualAccountOverride(index: number | null): ManagedAccount | null {
+		return this.rotation.setManualAccountOverride(index);
 	}
 
 	recordSuccess(

@@ -20,7 +20,7 @@ The npm bin is an installer for OpenCode config plus a thin standalone CLI
 ├── tui.ts          # thin lazy TUI entrypoint; default export also carries V2 `setup`
 ├── tui-runtime.ts  # TUI implementation: prompt quota status + details
 ├── lib/            # core runtime — module map and subsystem tables in lib/AGENTS.md
-├── lib/tools/      # 25 `codex-*` tool factories + registry — see lib/tools/AGENTS.md
+├── lib/tools/      # 26 `codex-*` tool factories + registry — see lib/tools/AGENTS.md
 ├── test/           # vitest suites — see test/AGENTS.md
 ├── scripts/        # npm bin (installer + standalone CLI), build and audit helpers
 ├── config/         # shipped opencode.json templates (minimal/modern/legacy)
@@ -35,8 +35,8 @@ The npm bin is an installer for OpenCode config plus a thin standalone CLI
 
 | Task | Location |
 | --- | --- |
-| V1 plugin orchestration | `index.ts` — OAuth loader, request pipeline, metrics, recovery, `ToolContext` assembly |
-| TUI quota status | `tui.ts`, `lib/tui-status.ts`, `lib/tui-quota-cache.ts`, `lib/codex-usage.ts` |
+| V1 plugin orchestration | `index-runtime.ts` — OAuth loader, request pipeline, metrics, recovery, `ToolContext` assembly |
+| TUI quota status | `tui-runtime.ts`, `lib/tui-status.ts`, `lib/tui-quota-cache.ts`, `lib/codex-usage.ts` |
 | OpenCode V2 adapter | `lib/opencode-v2.ts` + `lib/opencode-v2-provider.ts`, `lib/opencode-v2-rpc.ts`, `lib/opencode-v2-status.ts`, `lib/opencode-v2-tui.ts` |
 | `codex-*` tools | `lib/tools/index.ts` registry + one factory file per tool |
 | OAuth (PKCE, callback server, device/manual login) | `lib/auth/` |
@@ -52,8 +52,8 @@ The npm bin is an installer for OpenCode config plus a thin standalone CLI
 ## OPENCODE V2
 
 V2 loads the same package via `setup`, not the V1 `server` hook. `index.ts`'s
-default export is `{ id, server, setup }`; `setup` dynamically imports
-`lib/opencode-v2.ts` and passes `createPluginRuntime` (the V1 factory), so
+default export is `{ id, server, setup }`; `setup` lazily loads the runtime and
+passes its `createPluginRuntimeForV2` handoff to `setupV2` in `lib/opencode-v2.ts`, so
 rotation, the auth loader, the tool registry, and the disposal hook are shared —
 only the host contract differs. Per-location `createStorageScope`
 (`lib/storage/state.ts`) keeps each V2 location's account-storage state separate.

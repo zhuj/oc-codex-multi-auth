@@ -109,6 +109,7 @@ describe("AccountManager.disposeShutdownHandler", () => {
 			const switchAccount = createCodexAccountSwitcher({
 				cachedAccountManagerRef, accountManagerPromiseRef: { current: Promise.resolve(incumbent) },
 				resolveMaskEmail: () => true, formatCommandAccountLabel: () => "Fixture",
+				manualAccountOverrideIdentityRef: { current: null },
 			} as ToolContext);
 			await expect(switchAccount(2, { signal: new AbortController().signal })).resolves.toMatchObject({ kind: "ok" });
 			managers.push(cachedAccountManagerRef.current);
@@ -139,6 +140,7 @@ describe("AccountManager.disposeShutdownHandler", () => {
 		const switchAccount = createCodexAccountSwitcher({
 			cachedAccountManagerRef, accountManagerPromiseRef: { current: Promise.resolve(manager) },
 			resolveMaskEmail: () => true, formatCommandAccountLabel: () => "Fixture",
+			manualAccountOverrideIdentityRef: { current: null },
 		} as ToolContext);
 		await expect(switchAccount(2, { signal: new AbortController().signal })).resolves.toMatchObject({ kind: "ok" });
 		const successor = cachedAccountManagerRef.current;
@@ -179,6 +181,7 @@ describe("AccountManager.disposeShutdownHandler", () => {
 		const switchAccount = createCodexAccountSwitcher({
 			cachedAccountManagerRef, accountManagerPromiseRef: { current: Promise.resolve(manager) },
 			resolveMaskEmail: () => true, formatCommandAccountLabel: () => "Fixture",
+			manualAccountOverrideIdentityRef: { current: null },
 		} as ToolContext);
 
 		await expect(switchAccount(2, { signal: new AbortController().signal })).resolves.toMatchObject({ kind: "disabled" });
@@ -278,6 +281,7 @@ describe("AccountManager.disposeShutdownHandler", () => {
 		const switchAccount = createCodexAccountSwitcher({
 			cachedAccountManagerRef, accountManagerPromiseRef,
 			resolveMaskEmail: () => true, formatCommandAccountLabel: () => "Fixture",
+			manualAccountOverrideIdentityRef: { current: null },
 		} as ToolContext);
 
 		await expect(switchAccount(2, { signal: new AbortController().signal })).resolves.toMatchObject({ kind: "ok" });

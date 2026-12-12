@@ -70,6 +70,8 @@ function buildCtx(maskEmail: boolean): ToolContext {
 		cachedAccountManagerRef: { current: null },
 		reloadAccountManagerAfterWrite: vi.fn(async () => {}),
 		accountManagerPromiseRef: { current: null },
+		reloadCachedAccountManager: vi.fn(async () => {}),
+		withAccountManagerMutation: async <T>(mutation: () => Promise<T>) => mutation(),
 	};
 	return ctx as unknown as ToolContext;
 }

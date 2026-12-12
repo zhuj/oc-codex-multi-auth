@@ -109,6 +109,8 @@ export interface AccountMetadataV3 {
 	organizationId?: string;
 	accountIdSource?: AccountIdSource;
 	accountLabel?: string;
+	/** Optional compact display name, independent of account identity. */
+	shortName?: string;
 	/** `chatgpt_plan_type` from the access token, e.g. `pro` or `team`. */
 	planType?: string;
 	accountTags?: string[];
@@ -129,6 +131,8 @@ export interface AccountMetadataV3 {
 	 */
 	tokenRotatedAt?: number;
 	enabled?: boolean;
+	/** Explicit operator preference. Temporary unavailability must not set this flag. */
+	userDisabled?: boolean;
 	addedAt: number;
 	lastUsed: number;
 	lastSwitchReason?: "rate-limit" | "initial" | "rotation";

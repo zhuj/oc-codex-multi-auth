@@ -24,6 +24,7 @@ export function createCodexRemoveTool(ctx: ToolContext): ToolDefinition {
 		formatCommandAccountLabel,
 		resolveMaskEmail,
 		getStatusMarker,
+		withAccountManagerMutation,
 	} = ctx;
 	const definition = tool({
 		description:
@@ -130,8 +131,8 @@ export function createCodexRemoveTool(ctx: ToolContext): ToolDefinition {
 						removedEmail?: string;
 				  };
 
-			const outcome = await withAccountStorageTransaction<RemoveOutcome>(
-				async (current, persist) => {
+			const outcome = await withAccountManagerMutation(
+				() => withAccountStorageTransaction<RemoveOutcome>(async (current, persist) => {
 					const storage = current;
 					const accounts = storage?.accounts ?? [];
 					const targetIndex = (resolvedIndex ?? 0) - 1;
@@ -203,7 +204,8 @@ export function createCodexRemoveTool(ctx: ToolContext): ToolDefinition {
 						matchingEmailRemaining,
 						removedEmail: account.email,
 					};
-				},
+				}),
+				(result) => result.kind === "ok",
 			);
 
 			if (outcome.kind === "invalid") {
@@ -250,8 +252,6 @@ export function createCodexRemoveTool(ctx: ToolContext): ToolDefinition {
 				}
 				return `Failed to remove ${outcome.label}: account storage could not be updated.`;
 			}
-
-			await ctx.reloadAccountManagerAfterWrite();
 
 			const { label, remaining, matchingEmailRemaining, removedEmail } = outcome;
 			const displayEmail = resolveDisplayEmail(removedEmail, maskEmail);

@@ -31,9 +31,16 @@ import type { AccountState, ManagedAccount } from "./state.js";
 import type { CustomSelectionRequest } from "../custom-rotation/selection.js";
 
 export class AccountRotation {
+	private manualOverride: ManagedAccount | null = null;
+
 	constructor(private readonly state: AccountState) {}
 
 	getCustomCandidates(request: CustomSelectionRequest): readonly ManagedAccount[] {
+		const manual = this.takeManualOverride(
+			request.family, request.model, request.preferredAccountIds,
+			request.poolMode === "strict", request.excludedIndices,
+		);
+		if (manual) return [manual];
 		const preferred = this.getPreferredSelectableIndices(
 			request.preferredAccountIds, request.family, request.model,
 			request.poolMode === "strict", request.excludedIndices,
@@ -47,10 +54,30 @@ export class AccountRotation {
 
 	acceptCustomCandidate(account: ManagedAccount, request: CustomSelectionRequest): ManagedAccount | null {
 		if (!this.getCustomCandidates(request).includes(account)) return null;
+		// Manual selection affects execution only, never the persisted active slot.
+		if (account.userDisabled) return this.useManualOverride(account);
 		this.state.currentAccountIndexByFamily[request.family] = account.index;
 		this.state.cursorByFamily[request.family] = (account.index + 1) % this.state.accounts.length;
 		account.lastUsed = nowMs();
 		return account;
+	}
+
+	setManualAccountOverride(index: number | null): ManagedAccount | null {
+		if (index === null) {
+			this.manualOverride = null;
+			return null;
+		}
+		if (!Number.isInteger(index)) return null;
+		const account = this.state.accounts[index];
+		if (!account) return null;
+		this.manualOverride = account.userDisabled ? account : null;
+		return account;
+	}
+
+	/** Temporary blocks still apply, but user disablement does not block this process. */
+	hasManualAccountOverride(account: ManagedAccount): boolean {
+		return this.manualOverride === account &&
+			this.state.canOverrideUserDisabled(account);
 	}
 
 	/**
@@ -69,8 +96,14 @@ export class AccountRotation {
 		account: ManagedAccount,
 		family: ModelFamily,
 		model?: string | null,
+		allowUserDisabled = false,
 	): boolean {
-		if (account.enabled === false) return false;
+		if (
+			(account.enabled === false || account.userDisabled) &&
+			!(allowUserDisabled && this.state.canOverrideUserDisabled(account))
+		) {
+			return false;
+		}
 		clearExpiredRateLimits(account);
 		clearExpiredQuotaExhaustion(account);
 		if (isQuotaExhausted(account)) return false;
@@ -78,6 +111,35 @@ export class AccountRotation {
 		if (this.state.isAccountCoolingDown(account)) return false;
 		const quotaKey = model ? `${family}:${model}` : family;
 		return getTokenTracker().hasToken(account.index, quotaKey);
+	}
+
+	private takeManualOverride(
+		family: ModelFamily,
+		model: string | null | undefined,
+		preferredAccountIds: readonly string[] | undefined,
+		strictPreferredPool: boolean,
+		excludedIndices: ReadonlySet<number> | undefined,
+	): ManagedAccount | null {
+		const account = this.manualOverride;
+		if (!account) return null;
+		if (this.state.accounts[account.index] !== account || !account.userDisabled) {
+			this.manualOverride = null;
+			return null;
+		}
+		if (excludedIndices?.has(account.index)) return null;
+		if (
+			strictPreferredPool &&
+			preferredAccountIds?.length &&
+			!preferredAccountIds.some((key) => matchesModelPoolAccountKey(account, key))
+		) {
+			return null;
+		}
+		return this.isSelectable(account, family, model, true) ? account : null;
+	}
+
+	private useManualOverride(account: ManagedAccount): ManagedAccount {
+		account.lastUsed = nowMs();
+		return account;
 	}
 
 	private getPreferredSelectableIndices(
@@ -120,6 +182,14 @@ export class AccountRotation {
 	): ManagedAccount | null {
 		const count = this.state.accounts.length;
 		if (count === 0) return null;
+		const manual = this.takeManualOverride(
+			family,
+			model,
+			preferredAccountIds,
+			strictPreferredPool,
+			excludedIndices,
+		);
+		if (manual) return this.useManualOverride(manual);
 		const preferredIndices = this.getPreferredSelectableIndices(
 			preferredAccountIds,
 			family,
@@ -148,6 +218,7 @@ export class AccountRotation {
 	}
 
 	getNextForFamily(family: ModelFamily, model?: string | null): ManagedAccount | null {
+		this.manualOverride = null;
 		const count = this.state.accounts.length;
 		if (count === 0) return null;
 
@@ -201,6 +272,14 @@ export class AccountRotation {
 	): ManagedAccount | null {
 		const count = this.state.accounts.length;
 		if (count === 0) return null;
+		const manual = this.takeManualOverride(
+			family,
+			model,
+			preferredAccountIds,
+			strictPreferredPool,
+			excludedIndices,
+		);
+		if (manual) return this.useManualOverride(manual);
 		const preferredIndices = this.getPreferredSelectableIndices(
 			preferredAccountIds,
 			family,
@@ -297,6 +376,14 @@ export class AccountRotation {
 	): ManagedAccount | null {
 		const count = this.state.accounts.length;
 		if (count === 0) return null;
+		const manual = this.takeManualOverride(
+			family,
+			model,
+			preferredAccountIds,
+			strictPreferredPool,
+			excludedIndices,
+		);
+		if (manual) return this.useManualOverride(manual);
 		const preferredIndices = this.getPreferredSelectableIndices(
 			preferredAccountIds,
 			family,
@@ -576,7 +663,7 @@ export class AccountRotation {
 		// wait" and its caller answered 503 instead of a 429 with a retry hint.
 		const pooledKeys = accountIds?.length ? accountIds : null;
 		const inPool = (account: ManagedAccount): boolean =>
-			account.enabled !== false &&
+			(account.enabled !== false || this.hasManualAccountOverride(account)) &&
 			!excludedIndices?.has(account.index) &&
 			(pooledKeys === null ||
 				pooledKeys.some((key) => matchesModelPoolAccountKey(account, key)));
@@ -592,7 +679,7 @@ export class AccountRotation {
 			enabledCount += 1;
 			// isSelectable also performs the same expired-stamp cleanup and
 			// token-refill accounting the old exhaustive filter relied on.
-			if (this.isSelectable(account, family, model)) {
+			if (this.isSelectable(account, family, model, this.hasManualAccountOverride(account))) {
 				hasAvailable = true;
 			}
 		}
@@ -646,11 +733,9 @@ export class AccountRotation {
 			// An account blocked only by a depleted local token bucket becomes
 			// available again after refill; include that wait so a fully
 			// token-depleted pool waits for refill instead of returning 0 (503).
-			if (account.enabled !== false) {
-				const tokenWait = tokenTracker.msUntilToken(account.index, tokenQuotaKey);
-				if (tokenWait > 0 && Number.isFinite(tokenWait)) {
-					addBlock(tokenWait);
-				}
+			const tokenWait = tokenTracker.msUntilToken(account.index, tokenQuotaKey);
+			if (tokenWait > 0 && Number.isFinite(tokenWait)) {
+				addBlock(tokenWait);
 			}
 
 			if (hasBlock) minWait = Math.min(minWait, accountWait);

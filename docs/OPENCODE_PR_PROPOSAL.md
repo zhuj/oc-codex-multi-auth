@@ -6,8 +6,8 @@ This page records the current host-integration surface that `oc-codex-multi-auth
 
 | Surface | Current behavior |
 | --- | --- |
-| OpenCode V1 provider plugin | `index.ts` exports the provider runtime and registers the request pipeline, account tools, and disposal hooks. |
-| OpenCode V1 TUI plugin | `tui.ts` renders quota status and account details beside the prompt. |
+| OpenCode V1 provider plugin | `index.ts` lazy-loads `index-runtime.ts`, which registers the request pipeline, account tools, and disposal hooks. |
+| OpenCode V1 TUI plugin | `tui.ts` lazy-loads `tui-runtime.ts`, which renders quota status and account details beside the prompt. |
 | OpenCode V2 plugin | The same package exports a `setup` hook that adapts routing, tools, status RPC, and TUI slots without duplicating account storage. |
 | Installer | Registers package entries in OpenCode configuration and refreshes the package cache. It does not run a daemon. |
 

@@ -8,7 +8,7 @@ Public overview of how the plugin installs config, handles ChatGPT Plus/Pro OAut
 
 - `oc-codex-multi-auth` is an OpenCode plugin. Its npm bin is an installer plus a small standalone CLI, not a replacement for OpenCode.
 - OpenCode loads `dist/index.js` as the provider plugin (built from `index.ts`) and `dist/tui.js` as the TUI quota-status plugin (built from `tui.ts`). On OpenCode 2.0.16+, the same default exports also carry a V2 `setup` hook (`lib/opencode-v2*.ts`) that reuses the shared V1 runtime.
-- The plugin registers **25** `codex-*` tools via **25 per-file factories** under `lib/tools/` (`codex-list`, `codex-switch`, `codex-warm`, and 22 others).
+- The plugin registers **26** `codex-*` tools via **26 per-file factories** under `lib/tools/` (`codex-list`, `codex-switch`, `codex-account-enabled`, `codex-warm`, and 22 others).
 - Requests to the ChatGPT-backed Codex API stay stateless: `store: false`, `stream: true`, and `reasoning.encrypted_content`.
 - GPT-6.2 Astra/Sol, GPT-6 Astra/Sol/Luna, GPT-6.1 Sol/Terra, the Daybreak tiers, and GPT-5.6 use the responses-lite request shape; other models keep the classic shape.
 - Account, config, backup, log, and quota state stays local under `~/.opencode` and `~/.config/opencode`. The global account pool is the default; per-project account pools are opt-in.
@@ -25,9 +25,9 @@ opencode auth login                npx -y oc-codex-multi-auth@latest
   |
   | OpenCode prompt -> provider fetch
   v
-index.ts
+index-runtime.ts
   |- resolve config (file + env overrides)
-  |- pick account: modelAccountPools -> rotationStrategy (hybrid default)
+  |- pick account: modelAccountPools -> manual override when eligible -> rotationStrategy
   |- refresh token if needed (queued, cross-process lease)
   |- shape body: native or legacy mode; responses-lite for GPT-6.2/GPT-6/5.6/Daybreak
   |- attach OAuth headers + client identity
@@ -37,7 +37,7 @@ chatgpt.com/backend-api/codex/responses  (or an explicitly trusted gateway)
   |
   |- SSE folded into a response; quota headers update the TUI cache
   v
-tui.ts renders prompt quota status; codex-* tools expose the same state
+tui-runtime.ts renders V1 prompt quota status; codex-* tools expose the same state
 ```
 
 ---
@@ -58,7 +58,7 @@ tui.ts renders prompt quota status; codex-* tools expose the same state
 
 Standalone commands (no agent loop): `doctor`, `status`, `list`, `limits`, `dashboard`, `health`, `diag`, `warm`. See [tools-and-cli.md](tools-and-cli.md).
 
-### Provider plugin (`index.ts`)
+### Provider plugin (`index-runtime.ts`)
 
 Owns the auth loader, account manager lifecycle, the custom fetch pipeline, runtime metrics, and `ToolContext` construction for the tool registry. `PluginInput.directory` (falling back to `worktree`) identifies the project for opt-in per-project storage; the global pool is used by default.
 
@@ -90,9 +90,9 @@ Auth methods exposed to OpenCode are the **four OAuth labels only**: default bro
 
 ### Tool registry
 
-`lib/tools/index.ts` builds the tool map from **25 per-file factories** under `lib/tools/`; every registered `codex-*` tool is its own file. Groups: setup (`codex-setup`, `codex-help`, `codex-next`), daily account use (`codex-list`, `codex-switch`, `codex-warm`, `codex-status`, `codex-limits`, `codex-reset`), metadata and routing (`codex-label`, `codex-tag`, `codex-note`, `codex-pool`, `codex-enable`, `codex-remove`, `codex-refresh`), diagnostics (`codex-health`, `codex-metrics`, `codex-doctor`, `codex-diag`, `codex-diff`), backup/secrets (`codex-export`, `codex-import`, `codex-keychain`), and the interactive `codex-dashboard`. Full catalog: [tools-and-cli.md](tools-and-cli.md).
+`lib/tools/index.ts` builds the tool map from **26 per-file factories** under `lib/tools/`; every registered `codex-*` tool is its own file. Groups: setup (`codex-setup`, `codex-help`, `codex-next`), daily account use (`codex-list`, `codex-switch`, `codex-account-enabled`, `codex-warm`, `codex-status`, `codex-limits`, `codex-reset`), metadata and routing (`codex-label`, `codex-tag`, `codex-note`, `codex-pool`, `codex-enable`, `codex-remove`, `codex-refresh`), diagnostics (`codex-health`, `codex-metrics`, `codex-doctor`, `codex-diag`, `codex-diff`), backup/secrets (`codex-export`, `codex-import`, `codex-keychain`), and the interactive `codex-dashboard`. Full catalog: [tools-and-cli.md](tools-and-cli.md).
 
-### TUI quota plugin (`tui.ts`)
+### TUI quota plugin (`tui-runtime.ts`)
 
 Reads the active account, the shared quota cache (`lib/tui-quota-cache.ts`), and usage endpoints to render a compact prompt status line during sessions, plus a `codex.quota.details` command. `quotaStatus.mode` selects `active`, `overview`, or `resets` screens (or a list to rotate). The request path writes quota snapshots from response headers so the line reflects the account that actually served the last request. In V1, `chat.headers` tags each request with its session in an internal header that the request path strips, records a per-session snapshot in `oc-codex-multi-auth-tui-sessions/`, and each session's line shows its own serving account.
 

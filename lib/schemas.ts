@@ -6,6 +6,7 @@
 import { z } from "zod";
 import { isAbsolute } from "node:path";
 import { MODEL_FAMILIES, type ModelFamily } from "./prompts/codex.js";
+import { normalizeTuiColor } from "./tui-color.js";
 
 // ============================================================================
 // Plugin Configuration Schema
@@ -32,6 +33,20 @@ export const PluginConfigSchema = z.object({
 	maskEmail: z.boolean().optional(),
 	maskEmailInQuotaDetails: z.boolean().optional(),
 	quotaDisplay: z.enum(["free", "used"]).optional(),
+	// Presentation mistakes should not discard unrelated routing/auth settings.
+	quotaSidebar: z.object({
+		enabled: z.boolean().optional(),
+		accountNames: z.enum(["short", "full", "number", "none"]).optional(),
+		showQuota: z.boolean().optional(),
+		showResetTimes: z.boolean().optional(),
+		showFiveHour: z.boolean().optional(),
+		color: z.string().transform((value) => normalizeTuiColor(value, "default")).catch("default").optional(),
+	}).optional(),
+	quotaRefresh: z.object({
+		enabled: z.boolean().optional(),
+		// A lower value must not turn two-second local status RPCs into API polls.
+		intervalMs: z.number().finite().min(0).max(MAX_CONFIG_DURATION_MS).optional(),
+	}).optional(),
 	beginnerSafeMode: z.boolean().optional(),
 	fastSession: z.boolean().optional(),
 	fastSessionStrategy: z.enum(["hybrid", "always"]).optional(),
@@ -73,6 +88,7 @@ export const PluginConfigSchema = z.object({
 	tokenRefreshSkewMs: z.number().min(0).max(MAX_CONFIG_DURATION_MS).optional(),
 	rateLimitToastDebounceMs: z.number().min(0).max(MAX_CONFIG_DURATION_MS).optional(),
 	toastDurationMs: z.number().min(1000).max(MAX_CONFIG_DURATION_MS).optional(),
+	rateLimitJitterFactor: z.number().min(0).max(1).optional(),
 	accountToasts: z.boolean().optional(),
 	perProjectAccounts: z.boolean().optional(),
 	credentialSnapshots: z.boolean().optional(),
@@ -104,7 +120,9 @@ export const PluginConfigSchema = z.object({
 		]).optional(),
 		rotateMs: z.number().min(1_000).max(MAX_CONFIG_DURATION_MS).optional(),
 		layout: z.enum(["accounts", "aggregate", "count", "total"]).optional(),
-		accountNames: z.enum(["number", "label", "none"]).optional(),
+		accountNames: z.enum(["number", "label", "short", "none"]).optional(),
+		activeAccountName: z.enum(["short", "full", "number", "none"]).optional(),
+		color: z.string().transform((value) => normalizeTuiColor(value)).catch("auto").optional(),
 		order: z.enum([
 			"number",
 			"most-used",
@@ -193,6 +211,7 @@ export const AccountMetadataV3Schema = z.object({
 	organizationId: z.string().optional(),
 	accountIdSource: AccountIdSourceSchema.optional(),
 	accountLabel: z.string().optional(),
+	shortName: z.string().optional(),
 	planType: z.string().optional(),
 	accountTags: AccountTagsSchema,
 	accountNote: AccountNoteSchema,
@@ -203,6 +222,7 @@ export const AccountMetadataV3Schema = z.object({
 	oauthScope: z.string().optional(),
 	tokenRotatedAt: z.number().optional(),
 	enabled: z.boolean().optional(),
+	userDisabled: z.boolean().optional(),
 	addedAt: z.number(),
 	lastUsed: z.number(),
 	lastSwitchReason: SwitchReasonSchema.optional(),

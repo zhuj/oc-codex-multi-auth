@@ -245,12 +245,12 @@ Legacy display names can still normalize. If no model is supplied, the default i
 
 File: `~/.opencode/openai-codex-auth-config.json`
 
-The file is re-read cheaply on every request: the loader compares the file's
-stat signature (mtime, ctime, size, inode) and only re-reads when it changes,
-re-validating only when the content did. An incomplete write, invalid JSON, or
-a temporarily missing file keeps the last usable config; write `{}` to reset
-everything to defaults. Most fields apply to the next request — see
-[What hot-reloads](#what-hot-reloads).
+The loader checks the file’s stat signature (mtime, ctime, size, inode) on
+every request. A matching signature skips the read only after the loader
+has confirmed the file outside the rapid-rewrite window. It revalidates only
+when the text changes. An incomplete write, invalid JSON, or a temporarily
+missing file keeps the last usable config; write `{}` to reset to defaults.
+Most fields apply to the next request. See [What hot-reloads](#what-hot-reloads).
 
 ### Field reference
 
@@ -302,6 +302,7 @@ CLI, run it from inside a real project to reach that project's pool, or pass
 | `retryAllAccountsRateLimited` | `CODEX_AUTH_RETRY_ALL_RATE_LIMITED` | boolean | `true` | — | wait and retry when every account is rate-limited |
 | `retryAllAccountsMaxWaitMs` | `CODEX_AUTH_RETRY_ALL_MAX_WAIT_MS` | number (ms) | `0` | ≥0; **no 24h ceiling** | cap on the all-accounts-limited wait. A positive bound applies unchanged; `0` asks to wait as long as the backend requires, which an interactive request caps at a 10-minute ceiling unless `CODEX_RETRY_ALL_UNBOUNDED=1` |
 | `retryAllAccountsMaxRetries` | `CODEX_AUTH_RETRY_ALL_MAX_RETRIES` | integer | `Infinity` | int ≥0 | max attempts in the all-limited loop (omit the key for unlimited) |
+| `rateLimitJitterFactor` | `CODEX_AUTH_RATE_LIMIT_JITTER_FACTOR` | number | `0.2` | file: 0 to 1; env: clamped 0 to 1 | jitter for short and all-account rate-limit waits only; empty-response retry jitter remains `0.2` |
 | `emptyResponseMaxRetries` | `CODEX_AUTH_EMPTY_RESPONSE_MAX_RETRIES` | integer | `2` | int ≥0 | retries after an empty SSE/response body |
 | `emptyResponseRetryDelayMs` | `CODEX_AUTH_EMPTY_RESPONSE_RETRY_DELAY_MS` | number (ms) | `1000` | 0–86400000 | delay between empty-response retries |
 | `fetchTimeoutMs` | `CODEX_AUTH_FETCH_TIMEOUT_MS` | number (ms) | `60000` | 1000–86400000 | upstream fetch timeout |
@@ -335,6 +336,8 @@ config `fallbackOnUnsupportedCodexModel` > `strict`.
 | `maskEmailInQuotaDetails` | `CODEX_TUI_MASK_EMAIL_DETAILS` | boolean | `false` | — | also mask the active account email in the quota details dialog (needs `maskEmail`) |
 | `quotaDisplay` | `CODEX_AUTH_QUOTA_DISPLAY` | `free` \| `used` | `free` | — | word every quota percentage as headroom (`88% left`) or consumption (`12% used`); presentation only — thresholds, exhaustion, and JSON fields stay keyed on remaining. See [Quota percentage display](#quota-percentage-display) |
 | `quotaStatus` | (file only) | object | see below | — | shape of the prompt quota status line — see [Pool-wide quota status](#pool-wide-quota-status) |
+| `quotaSidebar` | (file only) | object | see below | — | OpenCode V2 account list, quota windows and reset countdowns |
+| `quotaRefresh` | (file only) | object | `{enabled: true, intervalMs: 600000}` | interval clamped to at least 600000 ms | shared background pool reads for the TUI; separate from the existing quota-notification/credit-protection monitor |
 | `quotaNotifications` | — | object | see below | — | macOS quota alerts + the credit-protection poll — see [Quota notifications](#quota-notifications) |
 | `limitsSort` | (file only) | object | `{by: "account", direction: "asc"}` | `by`: `account`/`usage`/`reset`; `direction`: `asc`/`desc` | default account order for the standalone `limits` CLI; `--sort`/`--asc`/`--desc` override. See [What `limits` reports](tools-and-cli.md#what-limits-reports) |
 | `toastDurationMs` | `CODEX_AUTH_TOAST_DURATION_MS` | number (ms) | `5000` | 1000–86400000 | how long toast notifications stay visible |
@@ -348,7 +351,9 @@ config `fallbackOnUnsupportedCodexModel` > `strict`.
 | `quotaStatus.mode` | (file only) | `active` \| `overview` \| `resets` \| `credits`, or array | `active` | unknown names dropped | which screens to show; a list alternates every `rotateMs` |
 | `quotaStatus.rotateMs` | (file only) | number (ms) | `5000` | 1000–86400000 | per-screen dwell when `mode` is a list |
 | `quotaStatus.layout` | (file only) | `accounts` \| `aggregate` \| `count` \| `total` | `accounts` | — | per-account segments, grouped percentages, a count, or only the pool total |
-| `quotaStatus.accountNames` | (file only) | `number` \| `label` \| `none` | `number` | — | `#1`, the `codex-label`/email local part, or nothing |
+| `quotaStatus.accountNames` | (file only) | `number` \| `label` \| `short` \| `none` | `number` | — | pool screens: `#1`, the `codex-label`/email local part, configured `[short]`, or nothing |
+| `quotaStatus.activeAccountName` | (file only) | `short` \| `full` \| `number` \| `none` | `short` | — | active footer: `[work]`, the previous email hint (respecting masking), `[A1]`, or no account hint |
+| `quotaStatus.color` | (file only) | semantic name or `#RRGGBB` | `auto` | validated colors only | footer foreground; native theme colors in OpenCode V1 and V2 |
 | `quotaStatus.order` | (file only) | `number` \| `most-used` \| `least-used` \| `renewing-earliest` \| `renewing-latest` | `number` | — | account segment order |
 | `quotaStatus.multipliers` | (file only) | boolean | `false` | — | `5x`/`20x` plan allotment badges |
 | `quotaStatus.allotment` | (file only) | boolean | `false` | — | `24% of 26x`: the weighted pool total in 1x seats |
@@ -360,6 +365,115 @@ config `fallbackOnUnsupportedCodexModel` > `strict`.
 | `quotaStatus.rows` | (file only) | integer | `1` | 1–4 | row ceiling for the line — a ceiling, not a height |
 | `quotaStatus.showFor` | (file only) | `always` \| `codex-models` | `always` | — | `codex-models` hides the line unless the session runs a model this plugin routes |
 | `quotaStatus.prefix` | (file only) | string | `""` | 0–40 characters | text before the first row (for example `"OpenAI "`); later rows indent under it. Its columns come out of the line's width budget, and the line hides when none are left. Terminal control characters are stripped. OpenCode V1 and V2 |
+
+#### Short names, colors and the account sidebar
+
+These optional display settings go in `~/.opencode/openai-codex-auth-config.json`:
+
+```json
+{
+  "quotaStatus": {
+    "activeAccountName": "short",
+    "accountNames": "short",
+    "color": "auto"
+  },
+  "quotaSidebar": {
+    "enabled": true,
+    "accountNames": "short",
+    "showQuota": true,
+    "showResetTimes": true,
+    "showFiveHour": false,
+    "color": "default"
+  },
+  "quotaRefresh": {
+    "enabled": true,
+    "intervalMs": 600000
+  }
+}
+```
+
+For a JSON-backed pool, add `"shortName": "work"` to the account object in
+`oc-codex-multi-auth-accounts.json`, alongside fields such as `enabled`. Use the
+active pool's file: `~/.opencode/oc-codex-multi-auth-accounts.json` for the global
+pool, or the corresponding file under `~/.opencode/projects/` if per-project
+storage is enabled. Leave the rest of the account object unchanged. Store aliases
+on each account, not in the plugin config.
+
+The footer displays `[work]`, even for a single-account pool. Omit `shortName`
+to use the current one-based account number, such as `[A1]`. The nickname stays
+with its account when the pool is reordered. Terminal escapes, controls and
+brackets are stripped, and display is limited to 16 terminal columns without
+splitting graphemes. Nicknames are not email-masked; use non-sensitive text.
+
+OpenCode 2.3+ supports native foreground colors in both the prompt footer and
+the account sidebar. This implementation also uses the common V2 API already
+present in the package's supported SDK. Set `quotaStatus.color` or
+`quotaSidebar.color` to `auto`, `default`, `muted`, `accent`, `success`,
+`warning`, `error`, `info`, or an opaque six-digit hex color such as
+`"#80bfff"`. `auto` follows quota severity; `default` follows the host's normal
+text color. Semantic choices follow theme changes, while hex colors stay
+fixed. Invalid colors fall back to the default for that surface. These are
+native `fg` values, so ANSI escape sequences are neither needed nor accepted.
+`codexTuiColorProfile` continues to control the standalone CLI's terminal
+palette; it is separate from these host TUI foreground settings.
+
+| Sidebar field | Default | Effect |
+| --- | --- | --- |
+| `quotaSidebar.enabled` | `true` | show the OpenCode V2 sidebar section; `/codex-accounts` remains available when hidden |
+| `quotaSidebar.accountNames` | `short` | `short`: `[work]`; `full`: label/email with email masking; `number`: `[A1]`; `none`: omit the name (the account index remains) |
+| `quotaSidebar.showQuota` | `true` | show quota percentages, following `quotaDisplay` |
+| `quotaSidebar.showFiveHour` | `false` | include the 5-hour window in sidebar quota data and show its percentage when `showQuota` is on |
+| `quotaSidebar.showResetTimes` | `true` | show the weekly reset countdown in the sidebar when the backend reports a timestamp; works independently of `showQuota` |
+| `quotaSidebar.color` | `default` | heading and account-name color, using the same choices as `quotaStatus.color` |
+
+Click the **Codex accounts** heading (`▼` expanded, `▶` collapsed) or use
+**Toggle Codex accounts sidebar** in the command palette. When quota details
+are on, the account name and weekly percentage are bold. The compact line
+shows **25%** 5d by default, or 70%/**25%** 5d with `showFiveHour` enabled.
+The usage endpoint returns both windows in one response, so enabling the 5-hour
+window does not trigger an additional provider request.
+Muted colors reflect remaining quota even when displaying percent used. The
+`(disabled)` marker is dark red.
+
+All accounts remain listed when expanded. Disabled accounts use an existing cached reading
+when available and are not queried by the display. Missing readings say
+`quota unavailable`; missing percentages stay unknown. Old readings are
+marked stale, and failed usage reads are marked as failed refreshes.
+sidebar does not invent a reset time for an untouched rolling window. Once
+a known timestamp passes it says `reset due`; it does not assume quota has
+refilled until a later observation arrives.
+
+#### Display refresh request budget
+
+The footer, sidebar and account dialog reuse one pool producer. The V2 TUI's
+two-second status RPC refresh is a request to the OpenCode service, not a
+ChatGPT usage poll. Names, colors, layout changes and countdown ticks do not
+invalidate quota data or start their own provider polling loops.
+
+`quotaRefresh.intervalMs` defaults to **600000 ms (10 minutes)**. Values below
+that are clamped to ten minutes; the maximum is one day. Each sweep requests
+`/wham/usage` once per distinct enabled account, with concurrency limited to
+two. Successful and failed attempts both consume the interval. V1 and V2
+pool views share a cache and a credential-free attempt reservation beside
+the active account-storage file, so processes using that same pool share
+the budget. If coordination fails, the display keeps cached data instead of
+making an uncoordinated request. Recent matching quota response headers are
+also reused without an additional request.
+
+For **A** distinct enabled accounts, the default display sweep is at most
+**A usage GETs per ten-minute interval**, about **6A per hour** in steady
+state. This is half the previous V2 pool refresh frequency. The existing
+quota-notification/credit-protection monitor is independent (default
+30-minute interval), as are normal model requests, explicit account tools,
+and OAuth refreshes required for expired credentials.
+
+Set `"quotaRefresh": {"enabled": false}` for cache-only display: the V2 pool
+view and V1 quota display read available cached/header data without making
+usage or OAuth requests of their own. It does not disable the independent
+quota monitor. With no cached observations, some account quotas will remain
+unavailable until another existing request path supplies them. Hiding the
+sidebar or turning both quota/reset fields off also stops it from requesting
+pool data; the configured footer screens may still need that same data.
 
 #### `quotaNotifications` object
 
@@ -381,10 +495,12 @@ timeout fields, rotation and model pools, unsupported-model policy, and
 `perProjectAccounts` (switching scope waits for in-flight requests to drain,
 then moves the active pool — the other scope's files are left in place).
 
-The prompt status line polls `quotaStatus`, `quotaDisplay`, `maskEmail`, and
-`maskEmailInQuotaDetails`, and the UI runtime (`codexTuiV2`, color profile,
-glyphs) re-resolves per command render — display edits take effect within a
-couple of seconds, no restart.
+The prompt status line polls `quotaStatus`, `quotaRefresh`,
+`quotaDisplay`, `maskEmail`, and `maskEmailInQuotaDetails`. V2 also reads
+`quotaSidebar`. Display edits apply on the next local refresh (normally two
+seconds in V2; up to fifteen seconds for V1 config polling), without restarting
+the plugin or forcing an upstream quota refresh. The UI runtime
+(`codexTuiV2`, color profile, glyphs) re-resolves per command render.
 
 Still startup-bound:
 
@@ -422,6 +538,12 @@ quota window consumes `rateLimitShort` and retries the same account; anything
 longer, an exhausted window, or a spent `rateLimitShort` budget rotates to the
 next account, and when every account is limited the wait-and-retry loop
 consumes `rateLimitGlobal`.
+
+Set `"rateLimitJitterFactor": 0.2` in the runtime config to control jitter on
+short and all-account rate-limit waits. `CODEX_AUTH_RATE_LIMIT_JITTER_FACTOR=0.2`
+takes precedence over JSON. File values outside `0` to `1` are rejected;
+environment values are clamped to that range. Empty-response retries keep
+their fixed `0.2` jitter.
 
 ### Quota percentage display
 
@@ -627,7 +749,7 @@ there is no environment override for any field in it.
 | Field | Default | Effect |
 | --- | --- | --- |
 | `layout` | `accounts` | `accounts` gives one segment per account; `aggregate` collapses accounts sharing a percentage; `count` gives `24%: 3 accounts`; `total` shows only the pool percentage plus enabled extras |
-| `accountNames` | `number` | `number` gives `#1`; `label` gives the `codex-label` label or the email's local part; `none` drops the name |
+| `accountNames` | `number` | `number` gives `#1`; `label` gives the `codex-label` label or the email's local part; `short` gives a configured `[work]` alias; `none` drops the name |
 | `order` | `number` | `number`, `most-used`, `least-used`, `renewing-earliest`, `renewing-latest` |
 | `multipliers` | `false` | `5x` / `20x` plan allotment badges |
 | `allotment` | `false` | `24% of 26x` — what the pool the percentage is averaged over adds up to |
@@ -715,6 +837,31 @@ beginners who prefer quick failures and clear recovery over long retry loops.
 It forces `retryProfile` to `conservative`, empties `retryBudgetOverrides`,
 sets `retryAllAccountsRateLimited` to `false`, and caps
 `retryAllAccountsMaxRetries` at `1`.
+
+### Account automatic-routing eligibility
+
+Use `codex-account-enabled index=2 enabled=false` to persistently exclude an
+account from automatic `hybrid`, `sticky`, `round-robin`, and `custom` selection without
+deleting its credentials. Re-enable it with
+`codex-account-enabled index=2 enabled=true`. The persisted `userDisabled`
+metadata records operator intent separately from temporary unavailability such
+as missing OAuth scopes, quota windows, cooldowns, request-local exclusions, or
+an empty local token bucket. Plugin auto-disable notes remain independent of this
+preference: `codex-account-enabled` does not clear them. Use `codex-enable` to
+explicitly recover an auto-disabled account; it also clears user disablement.
+
+The in-session tool `codex-switch index=2` can explicitly select an account
+that was disabled by the user, without re-enabling it for automatic routing.
+The OpenCode V2 TUI’s `/codex-switch` command does not create this override;
+it requires an enabled account.
+
+The override lives only in the plugin process. Another successful switch
+clears or replaces it; re-enabling or removing the account, or restarting the
+process, clears it. Rate-limit failover does not clear the override: the
+account can serve requests again once the block expires and it is eligible.
+Strict model pools, quota and cooldown blocks, retry exclusions, and local
+token limits still apply. Manual selection cannot bypass OAuth scope checks
+or automatic auth or workspace disablement.
 
 ### Environment variables without a config field
 

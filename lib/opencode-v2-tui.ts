@@ -1,20 +1,49 @@
 import type { Plugin } from "@opencode/plugin/tui";
+import { MouseButton, type MouseEvent, type TextOptions } from "@opentui/core";
 import { createElement, spread } from "@opentui/solid";
 import { createSignal, onCleanup } from "solid-js";
 import { CodexStatusRpc } from "./opencode-v2-rpc.js";
+import { buildTuiAccountSidebar, formatTuiAccountSidebar, type SidebarTextFragment } from "./tui-account-sidebar.js";
+import { normalizeTuiColor, type TuiColor } from "./tui-color.js";
+import type { QuotaPromptTone } from "./tui-status.js";
 import { sanitizeDisplayBlock, sanitizeDisplayText } from "./ui/display-text.js";
 import { resolveUiGlyphs } from "./ui/theme.js";
+
+/** Native colors stay on the client and follow its current theme reactively. */
+function resolveV2Color(context: Plugin.Context, color: TuiColor, tone: QuotaPromptTone): TextOptions["fg"] {
+	const theme = context.theme;
+	const semantic = color === "auto"
+		? tone === "normal" ? "success"
+			: tone === "danger" ? "error"
+				: tone === "warning" || tone === "stale" ? "warning" : "muted"
+		: color;
+	if (semantic === "muted") return theme.text.muted ?? theme.text.base;
+	if (semantic === "accent") return theme.hue?.accent?.[500] ?? theme.text.base;
+	if (semantic === "success" || semantic === "warning" || semantic === "error" || semantic === "info") {
+		return theme.text.feedback?.[semantic]?.base ?? theme.text.base;
+	}
+	return semantic.startsWith("#") ? semantic : theme.text.base;
+}
+
+const SIDEBAR_TINTS = { warning: "#9a866c", danger: "#a37474", disabled: "#993e3e" } as const;
 
 /** Register quota and account views; return a disposer for the V2 TUI slots. */
 export function setupV2Tui(context: Plugin.Context) {
 	const [text, setText] = createSignal("");
-	const [accounts, setAccounts] = createSignal("Loading accounts…");
+	const [accounts, setAccounts] = createSignal<readonly SidebarTextFragment[]>([{ text: "Loading accounts…" }]);
 	const [accountStorage, setAccountStorage] = createSignal<"project" | "global" | "unknown">("unknown");
 	const [showFor, setShowFor] = createSignal("always");
+	const [statusColor, setStatusColor] = createSignal<TuiColor>("default");
+	const [statusTone, setStatusTone] = createSignal<QuotaPromptTone>("unknown");
+	const [sidebarEnabled, setSidebarEnabled] = createSignal(true);
+	const [sidebarColor, setSidebarColor] = createSignal<TuiColor>("default");
+	const [sidebarExpanded, setSidebarExpanded] = createSignal(true);
+	const toggleSidebar = () => { setSidebarExpanded(!sidebarExpanded()); };
 	const disposers = [context.ui.slot({
 		append: "app",
 		render: () => {
 			let details = "Quota is loading.";
+			let accountDetails = "Loading accounts…";
 			let disposed = false;
 			let pending = false;
 			const controller = new AbortController();
@@ -43,9 +72,22 @@ export function setupV2Tui(context: Plugin.Context) {
 					setText(sanitizeDisplayBlock(result.text, { maxLength: 1024 }) ?? "");
 					setShowFor(result.showFor);
 					setAccountStorage(result.accountStorage);
-					setAccounts(result.accounts.length ? result.accounts.map((account) =>
-						`${account.active ? glyphs.active : glyphs.inactive} ${account.index}. ${sanitizeDisplayText(account.label) ?? "unknown"}${account.enabled ? "" : " (disabled)"}`,
-					).join("\n") : "No Codex accounts in this pool.");
+					// Missing additive fields preserve older service behavior.
+					setStatusColor(normalizeTuiColor(result.statusColor, "default"));
+					setStatusTone(result.statusTone ?? "unknown");
+					setSidebarEnabled(result.sidebar?.enabled ?? true);
+					setSidebarColor(normalizeTuiColor(result.sidebar?.color, "default"));
+					const options = {
+						glyphs, quotaDisplay: result.quotaDisplay,
+						showQuota: result.sidebar?.showQuota ?? false,
+						showResetTimes: result.sidebar?.showResetTimes ?? false,
+						showFiveHour: result.sidebar?.showFiveHour ?? false,
+						// Count down from cached timestamps on the existing RPC
+						// refresh, without another timer or any provider request.
+						now: Date.now(),
+					};
+					setAccounts(buildTuiAccountSidebar(result.accounts, { ...options, compact: true }));
+					accountDetails = formatTuiAccountSidebar(result.accounts, options);
 					details = sanitizeDisplayBlock(result.details, { maxLength: 2048 }) ?? "Quota unavailable.";
 				} catch {
 					if (!disposed) {
@@ -53,8 +95,10 @@ export function setupV2Tui(context: Plugin.Context) {
 						// against this TUI's own environment.
 						const fallback = resolveUiGlyphs("auto");
 						setText("limits ?");
+						setStatusTone("unknown");
 						setAccountStorage("unknown");
-						setAccounts(`Accounts unavailable ${fallback.emDash} retry shortly.`);
+						accountDetails = `Accounts unavailable ${fallback.emDash} retry shortly.`;
+						setAccounts([{ text: accountDetails }]);
 						details = `Quota unavailable ${fallback.emDash} retry shortly.`;
 					}
 				} finally {
@@ -162,7 +206,7 @@ export function setupV2Tui(context: Plugin.Context) {
 								if (disposed || !selected) return;
 								({ index, fingerprint } = selected);
 							}
-							const { kind } = await rpc.switchAccount({ index, fingerprint }, options);
+							const { kind } = await rpc.switchAccount(fingerprint === undefined ? { index } : { index, fingerprint }, options);
 							if (disposed) return;
 							if (kind === "ok") {
 								context.ui.toast.show({ title: "Codex accounts", message: `Switched to account ${index}.`, variant: "success" });
@@ -187,13 +231,16 @@ export function setupV2Tui(context: Plugin.Context) {
 						await refresh();
 						await context.ui.dialog.alert({
 							title: "Codex accounts",
-							message: `${accounts()}\n\n${accountStorage() === "project"
+							message: `${accountDetails}\n\n${accountStorage() === "project"
 								? "Account storage: this project uses its own pool. If it has no account file yet, an existing global pool is used to seed it; later changes stay in this project."
 								: accountStorage() === "global"
 									? "Account storage: the global pool is shared across projects."
 									: "Account storage: unavailable — retry shortly to check which pool is in use."}\nTo change this, set "perProjectAccounts" to true (per-project) or false (global) in ~/.opencode/openai-codex-auth-config.json, then restart the OpenCode service and TUI. CODEX_AUTH_PER_PROJECT_ACCOUNTS overrides this setting: 1 enables per-project storage; 0 disables it.\n\nUse /codex-switch to pick an account, or /codex-switch NUMBER to select one directly.\n\nAdd an account: run opencode auth login${accountStorage() === "project" ? " from this project directory" : ""}, then select OpenAI → Codex OAuth (Add account — ChatGPT Plus/Pro). Repeat for each account, using a private browser window to choose a different login.`,
 						});
 					},
+				}, {
+					id: "codex.accounts.toggle", title: "Toggle Codex accounts sidebar", group: "Codex", palette: true,
+					run: toggleSidebar,
 				}],
 			}));
 			onCleanup(() => { disposed = true; controller.abort(); clearInterval(timer); });
@@ -217,19 +264,50 @@ export function setupV2Tui(context: Plugin.Context) {
 					}
 					return showFor() === "codex-models" && providerID && providerID !== "openai" ? "" : text();
 				},
-				get fg() { return context.theme.text.base; },
+				get fg() { return resolveV2Color(context, statusColor(), statusTone()); },
+				flexShrink: 1,
+				minWidth: 0,
+				wrapMode: "none",
+				truncate: true,
 			});
 			return element;
 		},
 	}), context.ui.slot({
 		append: "sidebar.content",
 		render: () => {
-			const element = createElement("text");
-			spread(element, {
-				get children() { return `\nCodex accounts\n${accounts()}\n/codex-accounts`; },
-				get fg() { return context.theme.text.base; },
+			const header = createElement("text");
+			const body = createElement("text");
+			const sidebar = createElement("box");
+			const baseColor = () => resolveV2Color(context, sidebarColor(), statusTone());
+			spread(header, {
+				get children() { return `${sidebarExpanded() ? "▼" : "▶"} Codex accounts`; },
+				get fg() { return baseColor(); },
+				selectable: false,
+				onMouseUp(event: MouseEvent) {
+					if (event.button === MouseButton.LEFT && !event.isDragging) toggleSidebar();
+				},
 			});
-			return element;
+			spread(body, {
+				get children() {
+					if (!sidebarExpanded()) return [];
+					return accounts().map(({ text, bold, tone }) => {
+						const span = createElement("span");
+						const fg = tone === "muted" ? resolveV2Color(context, "muted", "unknown") : tone ? SIDEBAR_TINTS[tone] : undefined;
+						spread(span, { children: text, style: { bold, fg } });
+						return span;
+					});
+				},
+				get fg() { return baseColor(); },
+				get visible() { return sidebarExpanded(); },
+			});
+			spread(sidebar, {
+				children: [header, body],
+				get visible() { return sidebarEnabled(); },
+				flexDirection: "column",
+				marginTop: 1,
+				flexShrink: 0,
+			});
+			return sidebar;
 		},
 	})];
 	return () => { for (const dispose of disposers) dispose(); };
