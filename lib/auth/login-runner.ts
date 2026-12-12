@@ -1,4 +1,9 @@
-import { isPersistedUserDisabled, mergeRoutingDisableNotes } from "../accounts/disabled.js";
+import {
+	hasAutoDisableNote,
+	isPersistedUserDisabled,
+	mergeRoutingDisableNotes,
+	stripAutoDisableNote,
+} from "../accounts/disabled.js";
 import {
 	extractAccountEmail,
 	extractAccountId,
@@ -97,14 +102,14 @@ export function mergeStoredAccountPair<T extends MergeableAccountRecord>(
 		}
 	}
 
-	const mergedEnabled =
-		target.enabled === false || source.enabled === false
-			? false
-			: target.enabled ?? source.enabled;
 	const mergedUserDisabled =
 		isPersistedUserDisabled(target) || isPersistedUserDisabled(source)
 			? true
 			: target.userDisabled ?? source.userDisabled;
+	const mergedEnabled =
+		mergedUserDisabled || target.enabled === false || source.enabled === false
+			? false
+			: target.enabled ?? source.enabled;
 
 	const targetCoolingDownUntil =
 		typeof target.coolingDownUntil === "number" && Number.isFinite(target.coolingDownUntil)
@@ -1063,10 +1068,14 @@ export async function persistAccountPool(
 			const account = accounts[index];
 			if (!account) continue;
 
-			// Fresh credentials are the repair a disabled slot asks for: the
-			// surviving record carries the login's token, so it re-enters
-			// rotation and any re-auth note that asked for the login is stale.
-			account.enabled = undefined;
+			// Fresh credentials repair temporary disables, not the operator's preference.
+			// Classify legacy records before clearing the flag or its provenance.
+			const userDisabled = isPersistedUserDisabled(account);
+			account.enabled = userDisabled ? false : undefined;
+			if (userDisabled) account.userDisabled = true;
+			if (hasAutoDisableNote(account.accountNote)) {
+				account.accountNote = stripAutoDisableNote(account.accountNote);
+			}
 			if (hasMissingScopeReauthNote(account.accountNote)) {
 				account.accountNote = stripReauthNote(account.accountNote);
 			}

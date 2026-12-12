@@ -1303,16 +1303,19 @@ describe("standalone oc-codex-multi-auth CLI commands", () => {
 	});
 
 	const stateDirOf = (home: string) => join(home, ".local", "state", "opencode");
+	const snapshotPathIn = (dir: string) => join(dir, "oc-codex-multi-auth-tui-quota-overview.json");
+	const poolDirOf = (home: string) => join(home, ".opencode");
 
 	const writePluginSnapshot = async (
 		home: string,
 		fetchedAt: number,
 		accounts: Array<Record<string, unknown>>,
+		dir = stateDirOf(home),
 	) => {
 		const { createUsageAccountFingerprint } = await import("../lib/codex-usage.js");
-		await mkdir(stateDirOf(home), { recursive: true });
+		await mkdir(dir, { recursive: true });
 		await writeFile(
-			join(stateDirOf(home), "oc-codex-multi-auth-tui-quota-overview.json"),
+			snapshotPathIn(dir),
 			JSON.stringify({
 				version: 1,
 				fetchedAt,
@@ -1334,6 +1337,77 @@ describe("standalone oc-codex-multi-auth CLI commands", () => {
 		resetAtMs,
 	});
 
+	it.each([
+		["pool-local", false, 65],
+		["legacy overview", false, 65],
+		["pool-local with newer request headers", true, 45],
+	])("limits: reads a %s snapshot without any provider call", async (location, hasLatest, leftPercent) => {
+		vi.resetModules();
+		tempHome = await createTempHome();
+		vi.stubEnv("HOME", tempHome);
+		vi.stubEnv("USERPROFILE", tempHome);
+		const now = Date.now();
+		const account = freshAccount({ expiresAt: now - 60_000 });
+		await writeAccounts(tempHome, [account]);
+		await writePluginSnapshot(tempHome, now - 1000, [
+			{ account, limits: [cachedWeekly(35, now + 86_400_000)] },
+		], location === "legacy overview" ? stateDirOf(tempHome) : poolDirOf(tempHome));
+		if (hasLatest) {
+			const { createUsageAccountFingerprint } = await import("../lib/codex-usage.js");
+			const { createTuiQuotaSnapshot, getTuiQuotaCachePath, writeTuiQuotaSnapshot } = await import("../lib/tui-quota-cache.js");
+			await writeTuiQuotaSnapshot(createTuiQuotaSnapshot({
+				fingerprint: createUsageAccountFingerprint(account), source: "headers", fetchedAt: now,
+				limits: [cachedWeekly(55, now + 86_400_000)],
+			}), getTuiQuotaCachePath(stateDirOf(tempHome)));
+		}
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected provider request"));
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+		const { runInstaller } = await import("../scripts/install-oc-codex-multi-auth-core.js");
+
+		const result = await runInstaller(["limits", "--json"], { env: { ...process.env } });
+
+		const output = JSON.parse(String(logSpy.mock.calls.at(-1)?.[0]));
+		expect(output.accounts[0]).toMatchObject({ source: "cache", limits: [{ leftPercent }] });
+		expect(fetchSpy).not.toHaveBeenCalled();
+		expect(result.exitCode).toBe(0);
+	});
+
+	it("limits: prefers the resolved project snapshot and falls back to matching legacy rows", async () => {
+		vi.resetModules();
+		tempHome = await createTempHome();
+		vi.stubEnv("HOME", tempHome);
+		vi.stubEnv("USERPROFILE", tempHome);
+		const projectDir = join(tempHome, "fake-project");
+		await mkdir(projectDir);
+		await writeFile(join(projectDir, "package.json"), "{}");
+		const { getProjectGlobalConfigDir } = await import("../lib/storage/paths.js");
+		const projectPoolDir = getProjectGlobalConfigDir(projectDir);
+		const now = Date.now();
+		const [first, second, foreign] = threeAccounts().map((account) => ({ ...account, expiresAt: now - 60_000 }));
+		await writeAccounts(tempHome, [foreign]);
+		await mkdir(projectPoolDir, { recursive: true });
+		await writeFile(join(projectPoolDir, "oc-codex-multi-auth-accounts.json"), JSON.stringify({
+			version: 3, activeIndex: 0, accounts: [first, second],
+		}));
+		const rows = (account: typeof first, used: number) => ({ account, limits: [cachedWeekly(used, now + 86_400_000)] });
+		await writePluginSnapshot(tempHome, now - 1000, [rows(first, 20)], projectPoolDir);
+		await writePluginSnapshot(tempHome, now, [rows(first, 90), rows(foreign, 99), rows(second, 65)]);
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected provider request"));
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+		const { runInstaller } = await import("../scripts/install-oc-codex-multi-auth-core.js");
+
+		const result = await runInstaller(["limits", "--json"], {
+			projectDir, env: { ...process.env, [PER_PROJECT_ENV]: "1" },
+		});
+
+		const output = JSON.parse(String(logSpy.mock.calls.at(-1)?.[0]));
+		expect(result).toMatchObject({ exitCode: 0, storageScope: "project" });
+		expect(output.accounts).toMatchObject([
+			{ source: "cache", limits: [{ leftPercent: 80 }] },
+			{ source: "cache", limits: [{ leftPercent: 35 }] },
+		]);
+		expect(fetchSpy).not.toHaveBeenCalled();
+	});
 	it("limits: reports the plugin's last readings without asking upstream", async () => {
 		vi.resetModules();
 		tempHome = await createTempHome();
@@ -1520,7 +1594,7 @@ describe("standalone oc-codex-multi-auth CLI commands", () => {
 		await writePluginSnapshot(tempHome, Date.now() - 60_000, [
 			{ account: pool[0], planType: "plus", limits: [cachedWeekly(40, Date.now() + 86_400_000)] },
 		]);
-		const fetchSpy = vi.spyOn(globalThis, "fetch");
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected provider request"));
 		vi.spyOn(console, "log").mockImplementation(() => {});
 		const { runInstaller } = await import("../scripts/install-oc-codex-multi-auth-core.js");
 
@@ -1590,10 +1664,10 @@ describe("standalone oc-codex-multi-auth CLI commands", () => {
 		vi.stubEnv("USERPROFILE", tempHome);
 		const pool = threeAccounts().slice(0, 1);
 		await writeAccounts(tempHome, pool);
-		const stale = Date.now() - 3 * 3_600_000;
-		await writePluginSnapshot(tempHome, stale, [
+		const fetchedAt = Date.now() - 1_000;
+		await writePluginSnapshot(tempHome, fetchedAt, [
 			{ account: pool[0], planType: "plus", limits: [cachedWeekly(40, Date.now() + 86_400_000)] },
-		]);
+		], poolDirOf(tempHome));
 		const fetchSpy = mockUsageSequence([weeklyPayload("plus", 70, 86_400)]);
 		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
 		const { runInstaller } = await import("../scripts/install-oc-codex-multi-auth-core.js");
@@ -1607,7 +1681,7 @@ describe("standalone oc-codex-multi-auth CLI commands", () => {
 		expect(output.readings.source).toBe("live");
 		expect(output.accounts[0].limits[0].leftPercent).toBe(30);
 		const written = JSON.parse(
-			await readFile(join(stateDirOf(tempHome), "oc-codex-multi-auth-tui-quota-overview.json"), "utf-8"),
+			await readFile(snapshotPathIn(poolDirOf(tempHome)), "utf-8"),
 		);
 		expect(written.fetchedAt).toBe(output.readings.readAt);
 		expect(written.accounts[0].limits[0]).toMatchObject({ usedPercent: 70 });
@@ -1634,8 +1708,7 @@ describe("standalone oc-codex-multi-auth CLI commands", () => {
 		expect(second.accounts[0].limits[0].leftPercent).toBe(80);
 	});
 
-	const snapshotPathOf = (home: string) =>
-		join(stateDirOf(home), "oc-codex-multi-auth-tui-quota-overview.json");
+	const snapshotPathOf = (home: string) => snapshotPathIn(poolDirOf(home));
 
 	const fileExists = async (path: string) =>
 		readFile(path).then(() => true, () => false);
@@ -1661,6 +1734,71 @@ describe("standalone oc-codex-multi-auth CLI commands", () => {
 		});
 
 		expect(await fileExists(snapshotPathOf(tempHome))).toBe(false);
+	});
+
+	it.each(["pool-local", "legacy overview"])("limits: a partial refresh carries a failed account only from the scoped file (%s)", async (location) => {
+		vi.resetModules();
+		tempHome = await createTempHome();
+		vi.stubEnv("HOME", tempHome);
+		vi.stubEnv("USERPROFILE", tempHome);
+		const pool = threeAccounts().slice(0, 2);
+		await writeAccounts(tempHome, pool);
+		const now = Date.now();
+		const fetchedAt = now - 60_000;
+		await writePluginSnapshot(tempHome, fetchedAt, [
+			{ account: pool[1], limits: [cachedWeekly(40, now + 86_400_000)] },
+		], location === "pool-local" ? poolDirOf(tempHome) : stateDirOf(tempHome));
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+			if (String(input).includes("/wham/accounts/check")) return Response.json({ accounts: [] });
+			return new Headers(init?.headers).get("chatgpt-account-id") === pool[0].accountId
+				? Response.json(weeklyPayload("plus", 20, 86_400))
+				: new Response("upstream error", { status: 500 });
+		});
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		const { runInstaller } = await import("../scripts/install-oc-codex-multi-auth-core.js");
+
+		const result = await runInstaller(["limits", "--refresh", "--json"], { env: { ...process.env } });
+
+		expect(result.exitCode).toBe(1);
+		expect(fetchSpy.mock.calls.filter(([url]) => String(url).includes("/wham/usage"))).toHaveLength(2);
+		if (location === "legacy overview") {
+			expect(await fileExists(snapshotPathOf(tempHome))).toBe(false);
+		} else {
+			const written = JSON.parse(await readFile(snapshotPathOf(tempHome), "utf-8"));
+			expect(written).toMatchObject({ fetchedAt, accounts: [
+				{ index: 1, limits: [{ usedPercent: 20 }] },
+				{ index: 2, fetchedAt, limits: [{ usedPercent: 40 }] },
+			] });
+		}
+	});
+
+	it("limits: updates the scoped file without losing a disabled account's cached quota", async () => {
+		vi.resetModules();
+		tempHome = await createTempHome();
+		vi.stubEnv("HOME", tempHome);
+		vi.stubEnv("USERPROFILE", tempHome);
+		const [active, disabled] = threeAccounts();
+		await writeAccounts(tempHome, [active, { ...disabled, enabled: false }]);
+		const now = Date.now();
+		const fetchedAt = now - 60_000;
+		await writePluginSnapshot(tempHome, fetchedAt, [
+			{ account: active, limits: [cachedWeekly(10, now + 86_400_000)] },
+			{ account: disabled, limits: [cachedWeekly(40, now + 86_400_000)] },
+		], poolDirOf(tempHome));
+		const fetchSpy = mockUsageSequence([weeklyPayload("plus", 20, 86_400)]);
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+		const { runInstaller } = await import("../scripts/install-oc-codex-multi-auth-core.js");
+
+		const result = await runInstaller(["limits", "--refresh", "--json"], { env: { ...process.env } });
+
+		expect(result.exitCode).toBe(0);
+		const output = JSON.parse(String(logSpy.mock.calls.at(-1)?.[0]));
+		expect(fetchSpy.mock.calls.filter(([url]) => String(url).includes("/wham/usage"))).toHaveLength(1);
+		const written = JSON.parse(await readFile(snapshotPathOf(tempHome), "utf-8"));
+		expect(written).toMatchObject({ fetchedAt: output.readings.readAt, accounts: [
+			{ index: 1, limits: [{ usedPercent: 20 }] },
+			{ index: 2, fetchedAt, limits: [{ usedPercent: 40 }] },
+		] });
 	});
 
 	it("limits: never reports one account's cached quota for another with the same email", async () => {
@@ -1697,7 +1835,7 @@ describe("standalone oc-codex-multi-auth CLI commands", () => {
 		await writeAccounts(tempHome, pool);
 		await writePluginSnapshot(tempHome, Date.now() - 3_600_000, [
 			{ account: pool[0], planType: "plus", limits: [cachedWeekly(40, Date.now() + 86_400_000)] },
-		]);
+		], poolDirOf(tempHome));
 		const home = tempHome;
 		let concurrent = "";
 		vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
@@ -1705,7 +1843,7 @@ describe("standalone oc-codex-multi-auth CLI commands", () => {
 			// The plugin's poller lands its own snapshot mid-run.
 			await writePluginSnapshot(home, Date.now(), [
 				{ account: pool[0], planType: "plus", limits: [cachedWeekly(55, Date.now() + 86_400_000)] },
-			]);
+			], poolDirOf(home));
 			concurrent = await readFile(snapshotPathOf(home), "utf-8");
 			return new Response(JSON.stringify(weeklyPayload("plus", 20, 86_400)));
 		});
@@ -1740,9 +1878,11 @@ describe("standalone oc-codex-multi-auth CLI commands", () => {
 
 		expect(JSON.parse(String(logSpy.mock.calls.at(-1)?.[0])).accounts[0].source).toBe("live");
 		expect(await fileExists(snapshotPathOf(tempHome))).toBe(false);
+		expect(await fileExists(snapshotPathIn(stateDirOf(tempHome)))).toBe(false);
+		expect(await fileExists(snapshotPathIn(tempHome))).toBe(false);
 	});
 
-	it("limits: does not overwrite a snapshot of a different pool", async () => {
+	it("limits: writes only current pool rows and leaves a foreign legacy overview intact", async () => {
 		vi.resetModules();
 		tempHome = await createTempHome();
 		vi.stubEnv("HOME", tempHome);
@@ -1766,6 +1906,11 @@ describe("standalone oc-codex-multi-auth CLI commands", () => {
 		);
 		expect(kept.accounts).toHaveLength(1);
 		expect(kept.accounts[0].limits[0].usedPercent).toBe(40);
+		const written = JSON.parse(await readFile(snapshotPathOf(tempHome), "utf-8"));
+		const { createUsageAccountFingerprint } = await import("../lib/codex-usage.js");
+		expect(written.accounts).toMatchObject([{
+			fingerprint: createUsageAccountFingerprint(pool[0]), limits: [{ usedPercent: 20 }],
+		}]);
 	});
 
 	it("limits: remembers workspace names instead of asking on every run", async () => {

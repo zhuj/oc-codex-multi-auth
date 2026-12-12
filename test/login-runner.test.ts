@@ -13,6 +13,7 @@ import {
 	type TokenSuccessWithAccount,
 } from "../lib/auth/login-runner.js";
 import { JWT_CLAIM_PATH } from "../lib/constants.js";
+import { AUTH_FAILURE_DISABLE_NOTE_MARKER } from "../lib/accounts/disabled.js";
 import { loadAccounts, saveAccounts, setStoragePathDirect } from "../lib/storage.js";
 import type { AccountMetadataV3, AccountStorageV3 } from "../lib/storage.js";
 import * as loadSaveModule from "../lib/storage/load-save.js";
@@ -95,6 +96,52 @@ describe("login-runner persistAccountPool", () => {
 		// Case-insensitive email index => merged into the existing entry, not appended.
 		expect(second?.accounts).toHaveLength(1);
 		expect(second?.accounts[0]?.refreshToken).toBe("refresh-new");
+	});
+
+	it.each([
+		{ description: "legacy operator disable", flags: { enabled: false }, accountNote: "Operator note." },
+		{ description: "explicit preference without its effective flag", flags: { userDisabled: true }, accountNote: "Operator note." },
+		{
+			description: "operator disable alongside temporary auth failure",
+			flags: { enabled: false, userDisabled: true },
+			accountNote: `Operator note. ${AUTH_FAILURE_DISABLE_NOTE_MARKER}`,
+		},
+	])("keeps a $description out of routing after persisted re-login", async ({ flags, accountNote }) => {
+		await saveAccounts({
+			version: 3,
+			accounts: [{
+				accountId: "acct-1", refreshToken: "rt-old", addedAt: 1, lastUsed: 1,
+				...flags, accountNote,
+			}],
+			activeIndex: 0,
+		});
+
+		await persistAccountPool([createTokenResult("acct-1", "rt-new")], false);
+
+		const loaded = await loadAccounts();
+		expect(loaded?.accounts).toHaveLength(1);
+		expect(loaded?.accounts[0]).toMatchObject({
+			refreshToken: "rt-new", enabled: false, userDisabled: true, accountNote: "Operator note.",
+		});
+	});
+
+	it("repairs an automatic auth disable on re-login without setting a routing preference", async () => {
+		await saveAccounts({
+			version: 3,
+			accounts: [{
+				accountId: "acct-1", refreshToken: "rt-old", addedAt: 1, lastUsed: 1,
+				enabled: false, accountNote: AUTH_FAILURE_DISABLE_NOTE_MARKER,
+			}],
+			activeIndex: 0,
+		});
+
+		await persistAccountPool([createTokenResult("acct-1", "rt-new")], false);
+
+		const loaded = await loadAccounts();
+		expect(loaded?.accounts).toHaveLength(1);
+		expect(loaded?.accounts[0]?.refreshToken).toBe("rt-new");
+		expect(loaded?.accounts[0]?.enabled).not.toBe(false);
+		expect(loaded?.accounts[0]?.userDisabled).not.toBe(true);
 	});
 
 	it("re-enables a disabled slot on re-login and clears its re-auth note", async () => {
@@ -578,6 +625,18 @@ describe("mergeStoredAccountPair (credential merge semantics)", () => {
 
 		expect(mergeStoredAccountPair(enabled, disabled).userDisabled).toBe(true);
 		expect(mergeStoredAccountPair(disabled, enabled).userDisabled).toBe(true);
+	});
+
+	it("canonicalizes an operator-disabled result when neither input carries the effective flag", () => {
+		const allowed = { refreshToken: "newer-fixture", lastUsed: 2 };
+		const disabled = { refreshToken: "older-fixture", lastUsed: 1, userDisabled: true };
+
+		expect(mergeStoredAccountPair(allowed, disabled)).toMatchObject({
+			refreshToken: "newer-fixture", enabled: false, userDisabled: true,
+		});
+		expect(mergeStoredAccountPair(disabled, allowed)).toMatchObject({
+			refreshToken: "newer-fixture", enabled: false, userDisabled: true,
+		});
 	});
 
 	it("keeps automatic disable attribution when login merges an operator-disabled duplicate", () => {

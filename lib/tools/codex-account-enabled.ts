@@ -2,8 +2,10 @@
 
 import { tool, type ToolDefinition } from "@opencode-ai/plugin/tool";
 import { hasAutoDisableNote, isPersistedUserDisabled } from "../accounts/state.js";
+import { createUsageAccountFingerprint } from "../codex-usage.js";
 import { logWarn } from "../logger.js";
 import { getWorkspaceIdentityKey, loadAccounts, withAccountStorageTransaction } from "../storage.js";
+import { captureStorageScope } from "../storage/state.js";
 import type { ToolContext } from "./index.js";
 import { rethrowIfRetryable, withToolErrorEnvelope } from "./output.js";
 
@@ -33,7 +35,8 @@ export function createCodexAccountEnabledTool(ctx: ToolContext): ToolDefinition 
 		},
 		async execute({ index, enabled }: { index?: number; enabled: boolean }): Promise<string> {
 			const ui = resolveUiRuntime();
-			const initialStorage = await loadAccounts();
+			const pool = captureStorageScope();
+			const initialStorage = await pool.run(loadAccounts);
 			if (!initialStorage || initialStorage.accounts.length === 0) {
 				return "No Codex accounts configured. Run: opencode auth login";
 			}
@@ -53,53 +56,55 @@ export function createCodexAccountEnabledTool(ctx: ToolContext): ToolDefinition 
 				resolvedIndex = selected + 1;
 			}
 
+			if (!pool.isCurrent()) return "Account selection changed.";
+			const targetIndex = resolvedIndex - 1;
+			const initialTarget = initialStorage.accounts[targetIndex];
+			if (!Number.isSafeInteger(targetIndex) || targetIndex < 0 || !initialTarget) {
+				return `Invalid account number: ${resolvedIndex}\n\nValid range: 1-${initialStorage.accounts.length}`;
+			}
+			const fingerprint = createUsageAccountFingerprint(initialTarget);
+
 			type EnablementOutcome =
-				| { kind: "invalid"; accountCount: number }
+				| { kind: "changed" }
 				| { kind: "save-failed"; label: string }
 				| { kind: "unchanged"; label: string; targetIdentity: string }
 				| { kind: "ok"; label: string; targetIdentity: string };
-			const outcome = await withAccountManagerMutation(
+			const outcome = await pool.run(() => withAccountManagerMutation(
 				async () => {
 					const result = await withAccountStorageTransaction<EnablementOutcome>(async (current, persist) => {
-					const targetIndex = (resolvedIndex ?? 0) - 1;
-					const account = current?.accounts[targetIndex];
-					if (
-						!current ||
-						!Number.isInteger(targetIndex) ||
-						targetIndex < 0 ||
-						!account
-					) {
-						return {
-							kind: "invalid",
-							accountCount: current?.accounts.length ?? 0,
-						};
-					}
-					const label = formatCommandAccountLabel(account, targetIndex, {
-						maskEmail: resolveMaskEmail(),
-					});
-					if (isPersistedUserDisabled(account) === !enabled) {
-						return { kind: "unchanged", label, targetIdentity: getWorkspaceIdentityKey(account) };
-					}
-
-					if (enabled) {
-						delete account.userDisabled;
-						if (!hasAutoDisableNote(account.accountNote) && !account.accountNote?.includes(REAUTH_NOTE_MARKER)) {
-							delete account.enabled;
+						const account = current?.accounts[targetIndex];
+						// Recheck after taking the lease: another update can move the slot
+						// or change the pool after the picker closes.
+						if (!pool.isCurrent() || !current || !account || createUsageAccountFingerprint(account) !== fingerprint) {
+							return { kind: "changed" };
 						}
-					} else {
-						account.userDisabled = true;
-						account.enabled = false;
-					}
-					try {
-						await persist(current);
-					} catch (error) {
-						rethrowIfRetryable(error);
-						logWarn("Failed to save account enablement", { error: String(error) });
-						return { kind: "save-failed", label };
-					}
-					return { kind: "ok", label, targetIdentity: getWorkspaceIdentityKey(account) };
+						const label = formatCommandAccountLabel(account, targetIndex, {
+							maskEmail: resolveMaskEmail(),
+						});
+						if (isPersistedUserDisabled(account) === !enabled) {
+							return { kind: "unchanged", label, targetIdentity: getWorkspaceIdentityKey(account) };
+						}
+
+						if (enabled) {
+							delete account.userDisabled;
+							if (!hasAutoDisableNote(account.accountNote) && !account.accountNote?.includes(REAUTH_NOTE_MARKER)) {
+								delete account.enabled;
+							}
+						} else {
+							account.userDisabled = true;
+							account.enabled = false;
+						}
+						try {
+							await persist(current);
+						} catch (error) {
+							rethrowIfRetryable(error);
+							logWarn("Failed to save account enablement", { error: String(error) });
+							return { kind: "save-failed", label };
+						}
+						return { kind: "ok", label, targetIdentity: getWorkspaceIdentityKey(account) };
 					});
 					if (
+						pool.isCurrent() &&
 						result.kind === "ok" &&
 						manualAccountOverrideIdentityRef.current === result.targetIdentity
 					) {
@@ -108,11 +113,9 @@ export function createCodexAccountEnabledTool(ctx: ToolContext): ToolDefinition 
 					return result;
 				},
 				(result) => result.kind === "ok",
-			);
+			));
 
-			if (outcome.kind === "invalid") {
-				return `Invalid account number: ${resolvedIndex}\n\nValid range: 1-${outcome.accountCount}`;
-			}
+			if (outcome.kind === "changed") return "Account selection changed.";
 			if (outcome.kind === "save-failed") {
 				return `Failed to ${enabled ? "enable" : "disable"} ${outcome.label}: account storage could not be updated.`;
 			}

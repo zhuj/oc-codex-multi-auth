@@ -1904,7 +1904,8 @@ async function runLimitsCommandInner(parsed, options = {}) {
 	// and keeps the result on disk. Reading that instead of asking upstream
 	// again is what makes this report instant, and it spares a large pool a
 	// burst of usage requests. `--refresh` still reads every account live.
-	const previous = await readPluginQuotaReadings(quotaCacheMod, quotaOverviewMod, stateDir);
+	const poolDir = resolution.scope === "explicit" ? undefined : dirname(storageMod.getStoragePath?.() ?? storagePath);
+	const previous = await readPluginQuotaReadings({ quotaCacheMod, quotaOverviewMod, stateDir, poolDir });
 	const cached = parsed.refresh ? undefined : previous;
 	const results = [];
 	// Only accounts that answered contribute to the pool total. An account that
@@ -2086,11 +2087,11 @@ async function runLimitsCommandInner(parsed, options = {}) {
 		try {
 			await writePluginQuotaReadings({
 				quotaCacheMod,
-				stateDir,
 				now,
 				live: liveOverviewAccounts,
 				previous,
-				pool: indices.map((index) => ({ index, account: accounts[index] })).filter(({ account }) => account),
+				pool: accounts,
+				indices,
 				usageMod,
 			});
 		} catch (error) {
@@ -2143,7 +2144,7 @@ async function runLimitsCommandInner(parsed, options = {}) {
 	return { exitCode: failedCount > 0 ? 1 : 0, action: "limits", storagePath, storageScope: resolution.scope };
 }
 
-/** Where OpenCode keeps its state, and so where the plugin's quota caches live. */
+/** Where OpenCode keeps its state, including the latest serving-account quota. */
 function resolveOpenCodeStateDir(env) {
 	const explicit = env.OPENCODE_STATE_DIR?.trim();
 	if (explicit) return explicit;
@@ -2152,20 +2153,26 @@ function resolveOpenCodeStateDir(env) {
 }
 
 /**
- * The plugin's last reading of the pool: the snapshot its status line polls,
- * with the request path's newer reading of the serving account folded in.
+ * Prefer the active pool's overview, with the shared OpenCode state file as a
+ * read-only fallback for seats missing from that overview. Keep the raw pool
+ * file separate so a write cannot carry over another pool's legacy rows.
  */
-async function readPluginQuotaReadings(quotaCacheMod, quotaOverviewMod, stateDir) {
+async function readPluginQuotaReadings({ quotaCacheMod, quotaOverviewMod, stateDir, poolDir }) {
 	if (!quotaCacheMod?.readTuiQuotaOverviewSnapshot) return undefined;
-	const raw = await quotaCacheMod.readTuiQuotaOverviewSnapshot(
-		quotaCacheMod.getTuiQuotaOverviewCachePath(stateDir),
-	);
-	if (!raw) return undefined;
-	const latest = await quotaCacheMod.readTuiQuotaSnapshot(
-		quotaCacheMod.getTuiQuotaCachePath(stateDir),
-	);
-	const snapshot = quotaOverviewMod?.mergeOverviewWithLatestAccount?.(raw, latest) ?? raw;
-	return { raw, snapshot };
+	const path = poolDir ? quotaCacheMod.getTuiQuotaOverviewCachePath(poolDir) : undefined;
+	const legacyPath = quotaCacheMod.getTuiQuotaOverviewCachePath(stateDir);
+	const raw = path ? await quotaCacheMod.readTuiQuotaOverviewSnapshot(path) : undefined;
+	const legacy = path && resolve(path) === resolve(legacyPath)
+		? undefined
+		: await quotaCacheMod.readTuiQuotaOverviewSnapshot(legacyPath);
+	const snapshots = [raw, legacy].filter(Boolean);
+	const latest = snapshots.length > 0
+		? await quotaCacheMod.readTuiQuotaSnapshot(quotaCacheMod.getTuiQuotaCachePath(stateDir))
+		: undefined;
+	return {
+		path, raw,
+		snapshots: snapshots.map((snapshot) => quotaOverviewMod?.mergeOverviewWithLatestAccount?.(snapshot, latest) ?? snapshot),
+	};
 }
 
 /**
@@ -2181,9 +2188,11 @@ function findPluginQuotaEntry(snapshot, account, usageMod) {
 }
 
 function findPluginQuotaReading(readings, account, usageMod) {
-	const found = findPluginQuotaEntry(readings.snapshot, account, usageMod);
-	if (!found) return undefined;
-	return { account: found, readAt: found.fetchedAt ?? readings.snapshot.fetchedAt };
+	for (const snapshot of readings.snapshots) {
+		const found = findPluginQuotaEntry(snapshot, account, usageMod);
+		if (found) return { account: found, readAt: found.fetchedAt ?? snapshot.fetchedAt };
+	}
+	return undefined;
 }
 
 /**
@@ -2268,47 +2277,56 @@ function toCachedLimitsReading(reading, usageMod, quotaDisplay) {
 
 /**
  * Write a live read of the whole pool as the plugin's snapshot, in the shape
- * its poller writes. The file is shared by every OpenCode window on the
- * machine, so it is written only when the result is at least as complete and
- * as current as what it replaces:
+ * its poller writes. The file is shared by OpenCode processes using the same
+ * pool, so it is written only when the result is as complete and current as
+ * what it replaces:
  *
  * - an account this run failed to read keeps its previous entry, and the
  *   snapshot then keeps the older time, exactly as the poller does; an account
  *   with no previous entry to keep means no write, because a snapshot missing
  *   an account would judge the pool on a subset;
+ * - a disabled account keeps a matching cached row for the sidebar without
+ *   aging the enabled pool or requiring a live read;
  * - a previous snapshot that describes a different pool is left alone, judged
  *   by fingerprint or by pool position and email, since a rotated token
  *   changes a fingerprint without changing the pool;
  * - a snapshot another process wrote while this run was reading is left
  *   alone, since it is as new as this one or newer.
  */
-async function writePluginQuotaReadings({ quotaCacheMod, stateDir, now, live, previous, pool, usageMod }) {
-	if (!quotaCacheMod?.writeTuiQuotaOverviewSnapshot) return;
+async function writePluginQuotaReadings({ quotaCacheMod, now, live, previous, pool, indices, usageMod }) {
+	if (!quotaCacheMod?.writeTuiQuotaOverviewSnapshot || !previous?.path) return;
+	const { path, raw } = previous;
 	const samePoolAs = (entry) =>
-		pool.some(({ index, account }) =>
+		pool.some((account, index) =>
 			entry.fingerprint === usageMod.createUsageAccountFingerprint(account) ||
 			(entry.index === index + 1 &&
 				typeof account.email === "string" &&
 				entry.email?.trim().toLowerCase() === account.email.trim().toLowerCase()),
 		);
-	if (previous && !previous.raw.accounts.every(samePoolAs)) return;
+	if (raw && !raw.accounts.every(samePoolAs)) return;
 	const accounts = [...live];
-	let carriedOver = false;
-	for (const { index, account } of pool) {
+	let fetchedAt = now;
+	const requiredIndices = new Set(indices);
+	for (const [index, account] of pool.entries()) {
+		const required = requiredIndices.has(index);
+		if (!account || (!required && account.enabled !== false)) continue;
 		if (accounts.some((entry) => entry.index === index + 1)) continue;
-		const kept = previous && findPluginQuotaEntry(previous.raw, account, usageMod);
-		if (!kept) return;
-		accounts.push({ ...kept, fetchedAt: kept.fetchedAt ?? previous.raw.fetchedAt });
-		carriedOver = true;
+		const kept = raw && findPluginQuotaEntry(raw, account, usageMod);
+		if (!kept) {
+			if (required) return;
+			continue;
+		}
+		const readAt = kept.fetchedAt ?? raw.fetchedAt;
+		accounts.push({ ...kept, index: index + 1, fetchedAt: readAt });
+		if (required) fetchedAt = Math.min(fetchedAt, readAt);
 	}
 	accounts.sort((left, right) => left.index - right.index);
-	const path = quotaCacheMod.getTuiQuotaOverviewCachePath(stateDir);
 	const current = await quotaCacheMod.readTuiQuotaOverviewSnapshot(path);
-	if (JSON.stringify(current) !== JSON.stringify(previous?.raw)) return;
+	if (JSON.stringify(current) !== JSON.stringify(raw)) return;
 	await quotaCacheMod.writeTuiQuotaOverviewSnapshot(
 		{
 			version: quotaCacheMod.TUI_QUOTA_CACHE_VERSION,
-			fetchedAt: carriedOver && previous ? Math.min(previous.raw.fetchedAt, now) : now,
+			fetchedAt,
 			accounts,
 		},
 		path,
